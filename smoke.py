@@ -16,7 +16,16 @@ requests = [
     ("notifications/initialized", {}),
     ("tools/list", {}),
 ]
-denied = ["invalid", "approve", "revoke", "camera.capture"]
+denied = [
+    "invalid",
+    "approve",
+    "revoke",
+    "camera.capture",
+    "publish",
+    "sdk",
+    "install",
+    "update",
+]
 actions = denied + ["registry", "permissions", "workflow"]
 if "--live" in sys.argv:
     actions += ["devices", "mentra", "status", "loop", "profile", "workflow"]

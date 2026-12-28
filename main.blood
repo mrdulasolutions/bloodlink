@@ -71,16 +71,64 @@ fn serve() -> u8 needs { std.sys.Stdio, std.sys.Process } {
     }
 }
 
+fn local_command(action: str) -> bool {
+    action == "sdk" || action == "registry" || action == "search" ||
+    action == "install" || action == "update" || action == "publish" || action == "doctor"
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            std.sys.Stdio.write_out(r#"BloodLink 0.2.0 | Local device tools for agents
+
+Usage: bloodlink COMMAND [ARGUMENTS]
+
+  devices                     Scan for Mentra Live glasses
+  approve ADDRESS             Grant one hour of telemetry access
+  permissions | revoke        Check or clear access
+  inspect | profile           Live inventory or saved snapshot
+  mentra | status             Battery or readiness and charging
+  verify | loop | workflow    Check, inspect and plan, or replan offline
+  mcp                         Serve agent tools over stdio
+
+  sdk --help                  Scaffold, record, attest and plan
+  registry --help             Manage local manifests and pinned catalogs
+  search [TERM]               Search the bundled community snapshot
+  install ID                  Install reviewed metadata from the snapshot
+  update                      Fetch and verify the pinned catalog
+  publish FILE [--submit]     Preview a manifest or open a GitHub pull request
+  doctor                      Check the environment and bundled catalog
+  --version                   Print version
+
+Start offline: bloodlink search mentra
+"#)?
+            return 0
+        }
+        if args[0] == "--version" {
+            std.sys.Stdio.write_out("BloodLink 0.2.0\n")?
+            return 0
+        }
         if args.len() == 2 && args[0] == "approve" {
             let reply = dispatch("approve",args[1])
             std.sys.Stdio.write_out(reply)?
             return if reply.starts_with("Error:") { 1 } else { 0 }
         }
-        if args.len() != 1 {
-            std.sys.Stdio.eprintln("bloodlink devices | inspect | mentra | status | verify | workflow | loop | registry | permissions | profile | approve ADDRESS | revoke | mcp")
+        if local_command(args[0]) {
+            let cmd = std.sys.command(".venv/bin/python")
+            cmd.args.push("tools_cli.py")
+            for arg in args { cmd.args.push(arg.clone()) }
+            cmd.timeout_ns = 150000000000
+            let output = std.sys.Process.run_status(cmd)?
+            std.sys.Stdio.write_out(output.stdout)?
+            if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+            return match output.status {
+                .Code { code } => code,
+                _ => 1,
+            }
+        }
+        if args.len() != 1 || args[0] == "approve" {
+            std.sys.Stdio.eprintln("Invalid arguments. See bloodlink --help")
             return 2
         }
         if args[0] == "mcp" { return serve() }
@@ -94,5 +142,6 @@ test "MCP cannot grant access or invoke arbitrary hardware operations" {
     assert allowed("devices") && allowed("mentra") && allowed("status")
     assert !allowed("approve") && !allowed("revoke")
     assert allowed("loop") && allowed("registry")
+    assert !allowed("publish") && !allowed("sdk") && !allowed("update")
     assert !allowed("shell") && !allowed("capture")
 }
