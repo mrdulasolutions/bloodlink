@@ -21,8 +21,8 @@ Stop when the next task requires an owner decision or unsupported firmware, or w
 Run from the repository root. These examples illustrate an offline draft for a hypothetical sensor.
 
 ```sh
-.venv/bin/python workflow.py scaffold demo-sensor --transport usb
-.venv/bin/python workflow.py record demo-sensor temperature.read https://example.org/spec "Illustrative only. Replace with a verified measurement format and constraints."
+./bloodlink sdk scaffold demo-sensor --transport usb
+./bloodlink sdk record demo-sensor temperature.read https://example.org/spec "Illustrative only. Replace with a verified measurement format and constraints."
 ```
 
 Edit `.local/sdk/demo-sensor/driver.py` and create `test_temperature_read.py` there. After reviewing the draft, run
@@ -34,10 +34,10 @@ Edit `.local/sdk/demo-sensor/driver.py` and create `test_temperature_read.py` th
 After a successful capability test, record the actual test summary.
 
 ```sh
-.venv/bin/python workflow.py attest demo-sensor temperature.read "Replace with the test command and outcomes"
+./bloodlink sdk attest demo-sensor temperature.read "Replace with the test command and outcomes"
 ```
 
-To plan against a local JSON profile, use `.venv/bin/python workflow.py plan path/to/profile.json`. The profile requires an adapter identifier and a list of capabilities with unique IDs. For example
+To plan against a local JSON profile, use `./bloodlink sdk plan path/to/profile.json`. The profile requires an adapter identifier and a list of capabilities with unique IDs. For example
 
 ```json
 {"adapter":"demo-sensor","transport":"usb","capabilities":[{"id":"temperature.read"}]}

@@ -102,6 +102,8 @@ class Tools(unittest.TestCase):
             ["sdk", "--help"],
             ["registry", "--help"],
             ["search", "mentra"],
+            ["registry", "search", "mentra"],
+            ["registry", "install", "mentra-live"],
             ["install", "mentra-live"],
             ["doctor"],
             ["publish", str(self.manifest)],

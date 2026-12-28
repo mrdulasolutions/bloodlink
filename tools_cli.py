@@ -148,6 +148,15 @@ def publish(file, submit):
 
 def main():
     cmd = sys.argv.pop(1)
+    # Respect the low-level directory + digest syntax as well as the shortcuts.
+    if cmd == "registry" and len(sys.argv) > 1:
+        sub = sys.argv[1]
+        if sub in ("publish", "update") or (
+            sub in ("search", "install")
+            and len(sys.argv) <= 3
+            and not any(arg.startswith("-") for arg in sys.argv[2:])
+        ):
+            cmd = sys.argv.pop(1)
     sys.argv[0] = f"bloodlink {cmd}"
     if cmd == "sdk":
         return workflow.main()
