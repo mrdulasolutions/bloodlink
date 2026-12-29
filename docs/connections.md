@@ -4,7 +4,7 @@ An **adapter** declares operations. A **connection** binds a reviewed adapter to
 
 ## Local setup
 
-Use `./bloodlink registry inspect FILE.json` to examine a definition before `./bloodlink install FILE.json`. A manifest must use a unique ID. To try a changed definition, use a new adapter ID or a separate checkout. Inspect it with `./bloodlink capabilities ID` before authorizing access.
+Use `./bloodlink registry inspect FILE.json` to examine a definition before `./bloodlink install FILE.json`. A manifest must use a unique ID. For published updates, [review the digest and version](../REGISTRY.md#upgrade-behavior) before upgrading and reconnecting. Inspect it with `./bloodlink capabilities ID` before authorizing access.
 
 ```text
 bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
@@ -16,7 +16,7 @@ bloodlink revoke @NAME
 
 Use a lowercase name starting with a letter, with digits and hyphens allowed after the first character. Omit the `@` when creating it. The name `index` is reserved. By default every declared action is included. Use `--only` to name a comma-separated subset. Every selected action must have a live handler for the adapter's transport.
 
-The grant expires in an hour. It pins the installed manifest bytes, the exact endpoint, the selected actions and the serial speed if applicable. The local `connect` command displays these private settings. `connections` shows names, adapters, transports, capabilities and expiry times. It does not probe the endpoint. An absent, expired or changed grant is unusable. Revoke before replacing an active grant. `revoke` without a name ends **all** named connections and the legacy grant.
+The grant expires in an hour. It pins the installed manifest bytes, the exact endpoint, the selected actions and the serial speed if applicable. The local `connect` command displays these private settings. `connections` shows names, adapters, transports, capabilities and expiry times. It does not probe the endpoint. An absent, expired or changed grant is unusable. Revoke before replacing an active grant. `revoke` without a name ends **all** named connections.
 
 ## Choose an endpoint
 
@@ -37,7 +37,7 @@ For a USB adapter, the name supplies the selector on every call. The agent canno
 ./bloodlink invoke @label model.read
 ```
 
-For Mentra Live, `./bloodlink connect glasses mentra-live AA:BB:CC:DD:EE:FF --only battery.read` limits the connection to the battery query. [USB](usb.md) and [Mentra](mentra.md) also document the older single-selector workflow.
+For Mentra Live, `./bloodlink connect glasses mentra-live AA:BB:CC:DD:EE:FF --only battery.read` limits the connection to the battery query. See [USB](usb.md) and [Mentra](mentra.md) for live examples.
 
 ## Line protocols
 
@@ -75,6 +75,6 @@ With the [simulator](../README.md#try-the-simulator) running, replace the port w
 ./bloodlink connect monitor lamp-bridge tcp:127.0.0.1:9000 --only brightness.read
 ```
 
-Launch the first MCP client with `["mcp","@desk"]` and the second with `["mcp","@monitor"]`. Only the first can change the level. You can pass multiple names to a client. Scoped servers permit `connections`, `capabilities`, `inspect`, `invoke`, `verify` and `profile`. A name remains in the client's scope when renewed, so avoid reusing it for unrelated hardware.
+Launch the first MCP client with `["mcp","@desk"]` and the second with `["mcp","@monitor"]`. Only the first can change the level. You can pass multiple names to a client. Scoped servers permit `connections`, `capabilities`, `inspect`, `invoke`, `verify`, [`session`](protocols.md) and `profile`. A name remains in the client's scope when renewed, so avoid reusing it for unrelated hardware.
 
 The MCP scope controls requests through that server. Agents with shell or workspace write access can change local permissions. Use separate OS accounts or isolation when stronger boundaries are needed. Revocation blocks new calls and profile access. It cannot undo operations already sent or delete saved files.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 preview
+
+Connect owner-selected adapters and endpoints by name. Limit operations per grant and connections per MCP client. Serial, TCP and bridge calls run in Blood on macOS and Linux.
+
+- Discover local endpoints and research a public model with an agent. Test new adapter drafts offline.
+- Run bounded serial and TCP sessions with binary frames or streamed lines.
+- Use the native macOS app for access control and activity history. The Mentra Live adapter supports CoreBluetooth and BlueZ.
+- Review and upgrade community adapters by digest. Reconnect after a manifest change.
+- Replace single-selector grants with `connect NAME ADAPTER ENDPOINT --only ...`. Older permission files no longer authorize hardware.
+
 ## 0.4.0 preview
 
 - Run `bloodlink mcp` directly. Set the client working directory to the project root. Remove references to the former launcher when upgrading.

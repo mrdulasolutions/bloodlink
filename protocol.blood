@@ -110,6 +110,7 @@ fn protocol_run(port: std.os.Fd, tcp: bool, plan: ProtocolPlan) -> str
         if plan.target.is_empty() { return move value }
         if !protocol_authorized(plan) { return "Error: connection changed or revoked during step $index" }
         let evidence = if step.action.op == "bridge.call" { "bridge_reply" } else { "transport_reply" }
+        log_activity(plan.target,plan.adapter,step.action.id,evidence,epoch())
         results.push("{\"capability\":\"${step.action.id}\",\"op\":\"${step.action.op}\",\"evidence\":\"$evidence\",\"value\":$value}")
     }
     let transport = if tcp { "network" } else { "serial" }

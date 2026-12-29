@@ -11,34 +11,34 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 | `draft ID MANIFEST_JSON FIXTURES_JSON` | Test and store a new local draft. Send `target`, `input` and `expected` over MCP |
 | `connections` | List approved names, actions and expiry times without probing endpoints |
 | `demo` | Verify the synthetic temperature example |
-| `devices` | List serial ports and adapters. Linux also enumerates USB and scans for supported BLE devices |
+| `devices` | List serial ports, supported BLE advertisements and adapters. Linux also enumerates USB |
 | `registry` | List locally callable adapters |
 | `capabilities TARGET` | Read the declared operations |
-| `inspect TARGET` | Describe a named connection or adapter. A legacy physical selector triggers a live inspection |
+| `inspect TARGET` | Describe a named connection or adapter without contacting hardware |
 | `invoke TARGET ACTION [INPUT]` | Run one operation |
 | `verify TARGET ACTION INPUT EXPECTED` | Compare the exact resulting string. Use an explicit expected value for a virtual check |
 | `loop TARGET [ACTION INPUT EXPECTED]` | Collect an observation and return the next task |
 | `profile TARGET` | Read the last saved observation for this target |
 | `workflow TARGET` | Ask for the next development task offline |
-| `permissions` | Check the legacy single-selector grant and Unix expiry time |
+| `session @NAME STEPS_JSON` | Run a [bounded sequence](protocols.md) on one open serial or TCP connection. Send the array as a string in `input` over MCP |
 
 See [named connections](connections.md) for supported endpoints, scope and wire formats. Supply an explicit capability for named hardware calls. Only `bridge.call` accepts an input string on those connections. Both `verify` and `loop` perform the operation again and can change device state.
 
-Legacy hardware actions can default to the approved selector. With an installed USB field adapter pass the selector in `input`. These field reads are transient. Inspect the physical selector to save a profile. Use `mentra` and `status` only as compatibility shortcuts for an approved pair of glasses.
+Grant hardware operations with `connect` first. The client passes a name such as `@glasses` as the target. Only `verify` and `loop` save full observations for `profile`.
 
 ## Local commands
 
 | Command | Effect |
 |---|---|
 | `connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]` | Grant selected capabilities on one endpoint for one hour |
-| `revoke @NAME`, `revoke` | End one connection or all grants, including legacy access |
-| `approve SELECTOR` | Replace the legacy USB or Mentra grant |
+| `revoke @NAME`, `revoke` | End one connection or all grants |
+| `activity [@NAME]` | Show up to 100 recent successful operations with names and times. Payloads and addresses are omitted |
 | `doctor`, `--version`, `--help` | Inspect the runtime |
 | `mcp [@NAME ...]` | Serve stdio requests in the current workspace. Names restrict the server to those connections |
 | `sdk --help` | Show scaffold, validation, fixture, source and attestation commands |
 | `registry --help` | Show local registry operations and [index tools](../REGISTRY.md) |
 | `search [TERM]`, `install ID` | Search the active snapshot or install an indexed record |
-| `install FILE.json [SHA256]` | Import a reviewed manifest under a new immutable ID |
+| `install FILE.json [SHA256]` | Import a reviewed manifest under a new ID. See [upgrades](../REGISTRY.md#upgrade-behavior) for a newer published version |
 | `update [REVISION SHA256]` | Download and verify a catalog snapshot over HTTPS. Use both full pins for another reviewed snapshot |
 | `publish FILE [--submit]` | Preview locally or submit a new record via GitHub HTTPS |
 

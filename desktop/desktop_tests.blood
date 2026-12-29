@@ -1,0 +1,86 @@
+namespace console
+
+fn sample_state() -> State {
+    let s = State {
+        root: "/work/BloodLink demo"
+        adapters: [Adapter { id:"lamp-bridge", name:"Lamp bridge", transport:"network", version:"1.0.0",
+            actions:[Action{id:"brightness.read",op:"bridge.call",value:""},
+                     Action{id:"brightness.set",op:"bridge.call",value:""}] },
+            Adapter { id:"serial-reader", name:"Serial line reader", transport:"serial", version:"1.0.0",
+            actions:[Action{id:"sample.read",op:"line.read",value:""}] }]
+        grants: [Grant { target:"@desk", adapter:"lamp-bridge", transport:"network",
+            capabilities:["brightness.read"], expires:4600 }]
+        events: [Entry { target:"@desk", adapter:"lamp-bridge", capability:"brightness.read",
+            evidence:"bridge_reply", observed_at:929 }]
+        name:"meter"
+        now:1000
+    }
+    finish_scan(mut s,r#"{"devices":[{"target":"serial:/dev/cu.demo","transport":"serial","model":"USB serial port","source":"system","interfaces":[],"candidates":[{"id":"serial-reader","source":"installed","match":"transport","capabilities":["sample.read"]}]}],"catalog_valid":true}"#)
+    s
+}
+
+test "discovery suggestions are inert and editing a target clears checked capabilities" {
+    let s = sample_state()
+    assert !s.failed && s.devices.len() == 1 && !s.scanning
+    assert s.endpoint.is_empty() && s.selected.is_empty() && grant_args(s).is_empty()
+    use_device(mut s,0)
+    assert s.selected == "serial-reader" && grant_args(s).is_empty()
+    toggle(mut s.only,"sample.read")
+    assert grant_args(s) == ["connect","meter","serial-reader","serial:/dev/cu.demo","9600","--only","sample.read"]
+    edit_endpoint(mut s,"serial:/dev/cu.other")
+    assert s.only.is_empty() && grant_args(s).is_empty()
+    edit_endpoint(mut s,"tcp:127.0.0.1:9401")
+    assert s.selected.is_empty()
+    choose(mut s,"lamp-bridge")
+    toggle(mut s.only,"brightness.read")
+    assert grant_args(s) == ["connect","meter","lamp-bridge","tcp:127.0.0.1:9401","--only","brightness.read"]
+    toggle(mut s.only,"brightness.read")
+    assert grant_args(s).is_empty()
+    toggle(mut s.only,"unknown")
+    assert grant_args(s).is_empty()
+    assert matches_endpoint("ble:00000000-1212-3434-5656-000000000000","ble")
+    assert !matches_endpoint("ble:00000000-1212-3434-5656-000000000000","serial")
+    finish_scan(mut s,"Error: simulated failure")
+    assert s.failed && s.devices.is_empty() && !s.scanning
+}
+
+test "packaged app and MCP both use absolute workspace paths and separate arguments" {
+    let s = sample_state()
+    assert workspace("${s.root}/desktop/BloodLink.app/Contents/MacOS/BloodLink") == s.root
+    assert workspace("/Applications/BloodLink.app/Contents/MacOS/BloodLink") == ""
+    let cmd = command(s.root,["connect","meter","sample","serial:/dev/cu.sample 2"])
+    assert cmd.cwd == s.root && cmd.program == "/work/BloodLink demo/bloodlink"
+    assert cmd.args.len() == 4 && cmd.args[3] == "serial:/dev/cu.sample 2"
+    assert config(s).is_empty()
+    toggle(mut s.targets,"@desk")
+    let client = std.json.Cursor.new(config(s)).field("mcpServers")?.field("bloodlink")?
+    assert client.field("cwd")?.as_str()? == s.root
+    assert client.field("command")?.as_str()? == cmd.program
+    assert config(s).contains(r#""args":["mcp","@desk"]"#)
+    assert !config(s).contains("serial:") && !config(s).contains("tcp:")
+    toggle(mut s.targets,"@desk")
+    assert config(s).is_empty()
+}
+
+test "all five views fit a native window and the scroll area starts below its toolbar" {
+    let s = sample_state()
+    use_device(mut s,0)
+    toggle(mut s.only,"sample.read")
+    toggle(mut s.targets,"@desk")
+    for width in [880.0f32,1024.0f32] {
+        let scene = ui.Scene.open<Msg>(2048,width,605.0)
+        scene.prefer(.Instant)
+        let window = ui.Window.headless(.Dark)
+        for page in [Page.Connections,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
+            s.page = page
+            scene.invalidate()
+            let _ = scene.step_with(s,mut window,ui.OutlineText{},draw)
+            let body = ui.key("root").child("body")
+            let toolbar = scene.rect_of(body.child("toolbar")) ?? ui.Rect.zero()
+            let scroll = scene.rect_of(body.child(title(page))) ?? ui.Rect.zero()
+            assert toolbar.x > 200.0 && toolbar.right() <= width
+            assert toolbar.h >= 30.0 && toolbar.bottom() < scroll.y
+            assert scroll.w >= 600.0 && scroll.h > 400.0 && scroll.bottom() <= 605.0
+        }
+    }
+}

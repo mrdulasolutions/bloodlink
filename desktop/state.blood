@@ -1,0 +1,256 @@
+namespace console
+
+@derive(std.Json)
+struct Action { id: str, op: str, value: str }
+@derive(std.Json)
+struct Adapter { id: str, name: str, transport: str, version: str, actions: Vec<Action> }
+@derive(std.Json)
+struct Grant { target: str, adapter: str, transport: str, capabilities: Vec<str>, expires: i64 }
+@derive(std.Json)
+struct Entry { target: str, adapter: str, capability: str, observed_at: i64, evidence: str }
+@derive(std.Json)
+struct Candidate { id: str, source: str }
+@derive(std.Json)
+struct Device { target: str, model: str, transport: str, candidates: Vec<Candidate> }
+@derive(std.Json)
+struct Discovery { devices: Vec<Device> }
+
+@derive(Copy, Eq)
+enum Page { Connections, Pair, Adapters, Agents, Activity }
+
+struct State {
+    root: str = ""
+    page: Page = .Connections
+    grants: Vec<Grant> = []
+    adapters: Vec<Adapter> = []
+    catalog: Vec<Adapter> = []
+    filter: str = ""
+    revoking: str = ""
+    devices: Vec<Device> = []
+    events: Vec<Entry> = []
+    now: i64 = 0
+    name: str = ""
+    endpoint: str = ""
+    baud: str = "9600"
+    selected: str = ""
+    only: Vec<str> = []
+    targets: Vec<str> = []
+    scanning: bool = false
+    copy: bool = false
+    note: str = ""
+    failed: bool = false
+}
+
+enum Msg {
+    Go(Page), Reload, Tick, Scan, Name(str), Endpoint(str), Baud(str), Use(u64),
+    Pick(str), Toggle(str), Filter(str), Install(str), GrantAccess, Revoke(str), Confirm, Share(str), Target(str), Copy
+}
+
+fn config(s: State) -> str {
+    if s.targets.is_empty() { return "" }
+    let args: Vec<str> = ["mcp"]
+    for t in s.targets { args.push(t.clone()) }
+    let exe = std.json.encode("${s.root}/bloodlink")
+    let cwd = std.json.encode(s.root)
+    "{\"mcpServers\":{\"bloodlink\":{\"command\":$exe,\"args\":${std.json.encode(args)},\"cwd\":$cwd}}}"
+}
+
+fn toggle(mut items: Vec<str>, name: str) {
+    for i in 0..items.len() {
+        if items[i] == name { let _ = try items.remove(i); return }
+    }
+    items.push(name.clone())
+}
+
+fn report(mut s: State, message: str, failed: bool) {
+    s.note = if message.is_empty() { "The runtime did not return a response." } else { message.trim() }
+    s.failed = failed
+}
+
+fn read_grants(mut s: State) needs { std.sys.Process, std.sys.Clock } {
+    s.now = std.sys.Clock.wall().ns / 1000000000
+    let json = cli(s.root,["connections"])
+    let .Ok(items) = try std.json.decode<Vec<Grant>>(json) else {
+        s.grants = []
+        s.targets = []
+        report(mut s,json,true)
+        return
+    }
+    // Never expand an empty or expired selection into an unscoped MCP server.
+    let keep = Vec.new<str>()
+    for row in items {
+        if s.targets.contains(row.target) { keep.push(row.target.clone()) }
+    }
+    s.targets = move keep
+    s.grants = move items
+    if s.page == .Activity {
+        let history = cli(s.root,["activity"])
+        let .Ok(log) = try std.json.decode<Vec<Entry>>(history) else {
+            s.events = []
+            report(mut s,history,true)
+            return
+        }
+        s.events = move log
+    }
+}
+
+fn refresh(mut s: State) needs { std.sys.Process, std.sys.Clock } {
+    read_grants(mut s)
+    s.only = []
+    let json = cli(s.root,["registry"])
+    let .Ok(items) = try std.json.decode<Vec<Adapter>>(json) else {
+        s.adapters = []
+        report(mut s,json,true)
+        return
+    }
+    s.adapters = move items
+    let catalog = cli(s.root,["search"])
+    let .Ok(options) = try std.json.decode<Vec<Adapter>>(catalog) else {
+        s.catalog = []
+        report(mut s,catalog,true)
+        return
+    }
+    s.catalog = move options
+}
+
+fn finish_scan(mut s: State, text: str) {
+    s.scanning = false
+    let .Ok(d) = try std.json.decode<Discovery>(text) else {
+        s.devices = []
+        report(mut s,text,true)
+        return
+    }
+    s.devices = move d.devices
+    if s.devices.is_empty() { report(mut s,"No local devices found. Enter an endpoint manually or scan again.",false) }
+}
+
+fn grant_args(s: State) -> Vec<str> {
+    let name = s.name.trim()
+    let endpoint = s.endpoint.trim()
+    if name.is_empty() || name.starts_with("@") || endpoint.is_empty() || s.only.is_empty() { return [] }
+    for a in s.adapters {
+        if a.id != s.selected || a.transport == "virtual" || !matches_endpoint(endpoint,a.transport) { continue }
+        for id in s.only {
+            let declared = false
+            for op in a.actions { if op.id == id { declared = true } }
+            if !declared { return [] }
+        }
+        let args: Vec<str> = ["connect",name.clone(),a.id.clone(),endpoint.clone()]
+        if a.transport == "serial" {
+            if s.baud.trim().is_empty() { return [] }
+            args.push(s.baud.trim())
+        }
+        args.push("--only")
+        args.push(std.text.join(s.only,","))
+        return move args
+    }
+    []
+}
+
+fn apply_grant(mut s: State) needs { std.sys.Process, std.sys.Clock } {
+    let args = grant_args(s)
+    if args.is_empty() {
+        report(mut s,"Choose an adapter, name, endpoint and at least one capability.",true)
+        return
+    }
+    let result = cli(s.root,args)
+    let .Ok(target) = try std.json.Cursor.new(result).field("target") else {
+        report(mut s,result,true)
+        return
+    }
+    let name = target.as_str() ?? ""
+    if name != "@${s.name.trim()}" { report(mut s,"Check the connection in the runtime.",true); return }
+    s.page = .Connections
+    s.name = ""
+    s.endpoint = ""
+    s.selected = ""
+    s.only = []
+    report(mut s,"Access granted to $name for one hour.",false)
+    read_grants(mut s)
+}
+
+fn choose(mut s: State, id: str) {
+    s.page = .Pair
+    if id != s.selected { s.only = [] }
+    for a in s.adapters {
+        if a.id == id && !matches_endpoint(s.endpoint.trim(),a.transport) { s.endpoint = "" }
+    }
+    s.selected = id.clone()
+}
+
+fn edit_endpoint(mut s: State, move endpoint: str) {
+    if s.endpoint != endpoint { s.only = [] }
+    s.endpoint = move endpoint
+    for a in s.adapters {
+        if s.selected == a.id && !matches_endpoint(s.endpoint.trim(), a.transport) { s.selected = "" }
+    }
+}
+
+fn use_device(mut s: State, i: u64) {
+    if i >= s.devices.len() { return }
+    let dev = s.devices[i]
+    let id = ""
+    for candidate in dev.candidates {
+        if candidate.source == "installed" && has_adapter(s,candidate.id) {
+            if !id.is_empty() { id = ""; break }
+            id = candidate.id.clone()
+        }
+    }
+    s.endpoint = dev.target.clone()
+    s.only = []
+    choose(mut s,id)
+    if id.is_empty() { report(mut s,"Choose or install a compatible adapter before granting access.",false) }
+}
+
+fn on(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Clock } {
+    if msg is .Tick {
+        if !s.scanning { read_grants(mut s) }
+        return
+    }
+    if s.scanning {
+        if msg is .Scan { s.scanning = false; report(mut s,"Discovery stopped.",false) }
+        return
+    }
+    s.note = ""
+    if !(msg is .Confirm) { s.revoking = "" }
+    match move msg {
+        .Tick => ()
+        .Go(p) => { s.page = p; read_grants(mut s) }
+        .Reload => refresh(mut s)
+        .Scan => { s.page = .Pair; s.scanning = true }
+        .Name(n) => s.name = move n
+        .Endpoint(e) => edit_endpoint(mut s,move e)
+        .Baud(b) => s.baud = move b
+        .Filter(t) => s.filter = move t
+        .Use(i) => use_device(mut s,i)
+        .Pick(id) => choose(mut s,id)
+        .Install(id) => {
+            let result = cli(s.root,["install",id.clone()])
+            let .Ok(item) = try std.json.decode<Adapter>(result) else { report(mut s,result,true); return }
+            if item.transport == "virtual" { report(mut s,"Installed $id for offline tests.",false); refresh(mut s); return }
+            report(mut s,"Installed $id. Choose which capabilities to allow.",false)
+            refresh(mut s)
+            choose(mut s,id)
+        }
+        .Toggle(id) => toggle(mut s.only,id)
+        .GrantAccess => apply_grant(mut s)
+        .Revoke(target) => s.revoking = move target
+        .Confirm => {
+            if s.revoking.is_empty() { return }
+            let result = cli(s.root,["revoke",s.revoking.clone()])
+            if result.starts_with("{") { report(mut s,"Connection revoked.",false) }
+            else { report(mut s,result,true) }
+            s.revoking = ""
+            read_grants(mut s)
+        }
+        .Share(target) => { s.targets = [move target]; s.page = .Agents }
+        .Target(target) => toggle(mut s.targets,target)
+        .Copy => {
+            let count = s.targets.len()
+            read_grants(mut s)
+            if count == 0 || count != s.targets.len() {
+                report(mut s,"Select a current connection to copy an agent configuration.",true)
+            } else { s.copy = true }
+        }
+    }
+}

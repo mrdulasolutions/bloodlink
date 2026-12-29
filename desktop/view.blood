@@ -1,0 +1,397 @@
+namespace console
+
+const BG: u32 = 0x141519
+const PANEL: u32 = 0x1d1f25
+const LINE: u32 = 0x32353d
+const TEXT: u32 = 0xf8f8fa
+const MUTED: u32 = 0xa7acb9
+const RED: u32 = 0xff807c
+const GREEN: u32 = 0x65d6bc
+
+fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color,1.0) }
+
+fn face(mut v: ui.View<Msg>, color: u32, size: f32, weight: u8) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size,weight), color: .Some(rgb(color)) })
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, label: str) {
+    v.text(key,label,face(mut v,TEXT,15.0,ui.FACE_SEMIBOLD))
+}
+
+fn caption(mut v: ui.View<Msg>, key: str, label: str) {
+    v.text_box(key,label,.Fill,.Hug,face(mut v,MUTED,13.0,ui.FACE_REGULAR))
+}
+
+fn mono(mut v: ui.View<Msg>, key: str, label: str) {
+    v.text_box(key,label,.Fill,.Hug,face(mut v,0xc9cdd8,12.0,ui.FACE_TABULAR_MONO))
+}
+
+fn icon(mut v: ui.View<Msg>, name: str, tint: u32, size: f32) {
+    v.system_symbol("symbol",name,size+5.0,size,2,.Color {color:rgb(tint)})
+}
+
+fn card(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box { style: v.style(ui.Style { bg:.Some(rgb(PANEL)), radius:14.0,
+        border_w:1.0,border:.Some(rgb(LINE)),clip_children:true }),
+        gap:10.0, pad:ui.Insets.all(18.0) }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if primary {0xc83942u32} else {0x30323au32})),
+        hover_bg: .Some(rgb(if primary {0xda434bu32} else {0x3a3d48u32})),
+        pressed_bg: .Some(rgb(if primary {0xa83139u32} else {0x424652u32})),
+        color: .Some(rgb(TEXT)), font: ui.Font.sized(13.0,ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(14.0,7.0), radius:8.0
+    })
+    v.button_box(key,label,.Hug,.Fixed(34.0),st,move msg)
+}
+
+fn badge(mut v: ui.View<Msg>, key: str, label: str, tint: u32) {
+    let st = v.style(ui.Style { radius:6.0,bg:.Some(ui.Color.from_rgb(tint,0.1)),
+        pad:ui.Insets.xy(8.0,4.0),color:.Some(rgb(tint)),font:ui.Font.sized(11.5,ui.FACE_SEMIBOLD) })
+    v.text(key,label,st)
+}
+
+fn input_style(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    let st = v.style(ui.Style { bg:.Some(rgb(0x121318)),border:.Some(rgb(0x3f414c)),border_w:1.0,
+        font:ui.Font.sized(13.0,ui.FACE_REGULAR),color:.Some(rgb(TEXT)),radius:7.0,
+        pad:ui.Insets.xy(10.0,6.0),caret_ink:.Some(rgb(RED)) })
+    ui.FieldSpec { w:.Fill,h:.Fixed(36.0),style:st }
+}
+
+fn title(p: Page) -> str {
+    match p {
+        .Connections => "Connections"
+        .Pair => "Add device"
+        .Adapters => "Adapters"
+        .Agents => "Agent setup"
+        .Activity => "Activity"
+    }
+}
+
+fn symbol(p: Page) -> str {
+    match p {
+        .Connections => "cable.connector"
+        .Pair => "plus.circle"
+        .Adapters => "square.stack.3d.up"
+        .Agents => "terminal"
+        .Activity => "waveform.path.ecg"
+    }
+}
+
+fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style{bg:.Some(rgb(0x191a1f))})
+    v.col("sidebar",ui.Box{w:.Fixed(205.0),h:.Fill,gap:5.0,style:side,pad:ui.Insets.xy(14.0,22.0)}) { v =>
+        v.row("logo",ui.Box{gap:9.0,align:.Center,pad:ui.Insets.xy(10.0,6.0)}) { v =>
+            icon(mut v,"drop.fill",RED,23.0)
+            v.text("product","BloodLink",face(mut v,TEXT,20.0,ui.FACE_SEMIBOLD))
+        }
+        v.spacer("above",.Fill,.Fixed(26.0))
+        for item in [Page.Connections,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
+            let active = item == s.page
+            let swatch = if active { RED } else { MUTED }
+            let row = v.style(ui.Style{bg:.Some(rgb(if active {0x35262cu32} else {0x191a1fu32})),
+                hover_bg:.Some(rgb(0x2c2e36)),radius:9.0})
+            v.row(title(item),ui.Box{h:.Fixed(39.0),align:.Center,gap:10.0,pad:ui.Insets.xy(11.0,0.0),style:row}) { v =>
+                icon(mut v,symbol(item),swatch,16.0)
+                v.text("label",title(item),face(mut v,if active {TEXT} else {0xc3c6cf},13.5,ui.FACE_SEMIBOLD))
+            }
+            v.on_click(.Go(item))
+        }
+        v.space()
+        v.col("scope",ui.Box{gap:7.0,pad:ui.Insets.xy(10.0,6.0)}) { v =>
+            v.row("local",ui.Box.row(6.0)) { v =>
+                icon(mut v,"lock.shield",GREEN,14.0)
+                v.text("local","Local workspace",face(mut v,GREEN,12.0,ui.FACE_SEMIBOLD))
+            }
+            caption(mut v,"time","Grants last one hour.")
+        }
+    }
+    v.rect("divider",ui.Box{w:.Fixed(1.0),h:.Fill,style:v.style(ui.Style{bg:.Some(rgb(LINE))})})
+}
+
+fn connection_list(s: State, mut v: ui.View<Msg>) {
+    if s.grants.is_empty() {
+        let bg = v.style(ui.Style{radius:16.0,bg:.Some(rgb(PANEL)),border_w:1.0,border:.Some(rgb(LINE))})
+        v.col("empty",ui.Box{style:bg,gap:14.0,h:.Fixed(268.0),align:.Center,justify:.Center}) { v =>
+            v.row("mark",ui.Box{w:.Hug,gap:15.0,align:.Center}) { v =>
+                icon(mut v,"terminal",MUTED,25.0)
+                v.system_symbol("middle","point.3.connected.trianglepath.dotted",35.0,27.0,3,.Color{color:rgb(RED)})
+                v.system_symbol("port","cpu",30.0,25.0,2,.Color{color:rgb(MUTED)})
+            }
+            v.text("intro","Connect your first device",face(mut v,TEXT,22.0,ui.FACE_SEMIBOLD))
+            v.text("what","You choose the hardware and the actions your agent can use.",face(mut v,MUTED,14.0,ui.FACE_REGULAR))
+            v.spacer("gap",.Fill,.Fixed(2.0))
+            button(mut v,"add","Add device",true,.Go(.Pair))
+        }
+        v.row("paths",ui.Box{gap:14.0}) { v =>
+            v.col("adapters",card(mut v)) { v =>
+                icon(mut v,"square.stack.3d.up",MUTED,18.0)
+                heading(mut v,"name","Browse adapters")
+                caption(mut v,"hint","Review available device operations.")
+                button(mut v,"open","Open adapters",false,.Go(.Adapters))
+            }
+            v.col("access",card(mut v)) { v =>
+                icon(mut v,"terminal",MUTED,18.0)
+                heading(mut v,"name","Configure an agent")
+                caption(mut v,"hint","Limit each client to named connections.")
+                button(mut v,"open","Agent setup",false,.Go(.Agents))
+            }
+        }
+        return
+    }
+    for g in s.grants {
+        let minutes = (g.expires-s.now+59)/60
+        v.col(g.target,card(mut v)) { v =>
+            v.row("heading",ui.Box.row(12.0)) { v =>
+                heading(mut v,"name",g.target)
+                badge(mut v,"transport",g.transport,MUTED)
+                v.space()
+                badge(mut v,"expiry","$minutes min left",GREEN)
+            }
+            mono(mut v,"adapter",g.adapter)
+            for i in 0..g.capabilities.len() {
+                v.row("cap$i",ui.Box.row(7.0)) { v =>
+                    icon(mut v,"checkmark",GREEN,11.0)
+                    mono(mut v,"capability",g.capabilities[i])
+                }
+            }
+            v.row("actions",ui.Box.row(8.0)) { v =>
+                button(mut v,"agent","Agent setup",false,.Share(g.target.clone()))
+                v.space()
+                if s.revoking == g.target {
+                    button(mut v,"cancel","Cancel",false,.Go(.Connections))
+                    button(mut v,"confirm","Confirm revoke",true,.Confirm)
+                } else { button(mut v,"revoke","Revoke",false,.Revoke(g.target.clone())) }
+            }
+        }
+    }
+}
+
+fn device_picker(s: State, mut v: ui.View<Msg>) {
+    v.col("scan",card(mut v)) { v =>
+        v.row("head",ui.Box.row(8.0)) { v =>
+            heading(mut v,"title","Local discovery")
+            v.space()
+            button(mut v,"find",if s.scanning {"Cancel scan"} else {"Scan devices"},false,.Scan)
+        }
+        if s.scanning { caption(mut v,"wait","Looking for local hardware…") }
+        else if s.devices.is_empty() {
+            caption(mut v,"tip","Scan this computer or enter a known endpoint below. Networks are never scanned.")
+        }
+        for i in 0..s.devices.len() {
+            let d = s.devices[i]
+            v.row("device$i",ui.Box.row(12.0)) { v =>
+                v.col("identity",ui.Box.col(4.0)) { v =>
+                    caption(mut v,"model",d.model)
+                    mono(mut v,"selector",d.target)
+                }
+                badge(mut v,"type",d.transport,MUTED)
+                button(mut v,"select","Use device",false,.Use(i))
+            }
+        }
+    }
+}
+
+fn pair(s: State, mut v: ui.View<Msg>) {
+    device_picker(s,mut v)
+    v.col("settings",card(mut v)) { v =>
+        heading(mut v,"title","Connection details")
+        v.row("fields",ui.Box.row(14.0)) { v =>
+            v.col("alias",ui.Box{gap:6.0,w:.Fixed(170.0)}) { v =>
+                caption(mut v,"label","Name")
+                v.field("name","bench",s.name,input_style(mut v),|move t| .Name(move t))
+            }
+            v.col("address",ui.Box.col(6.0)) { v =>
+                caption(mut v,"label","Endpoint")
+                v.field("endpoint","tcp:127.0.0.1:9000",s.endpoint,input_style(mut v),|move t| .Endpoint(move t))
+            }
+            if s.endpoint.starts_with("serial:") {
+                v.col("speed",ui.Box{gap:6.0,w:.Fixed(100.0)}) { v =>
+                    caption(mut v,"label","Baud rate")
+                    v.field("baud","9600",s.baud,input_style(mut v),|move t| .Baud(move t))
+                }
+            }
+        }
+        v.row("adapter",ui.Box.row(10.0)) { v =>
+            heading(mut v,"heading","Installed adapters")
+            v.space()
+            button(mut v,"browse","Browse catalog",false,.Go(.Adapters))
+        }
+        let count = 0u64
+        for a in s.adapters {
+            if a.transport == "virtual" || !matches_endpoint(s.endpoint,a.transport) { continue }
+            count += 1
+            v.row(a.id,ui.Box.row(12.0)) { v =>
+                icon(mut v,if a.id==s.selected {"checkmark.circle.fill"} else {"circle"},if a.id==s.selected {GREEN} else {MUTED},15.0)
+                mono(mut v,"name",a.id)
+                badge(mut v,"transport",a.transport,MUTED)
+            }
+            v.on_click(.Pick(a.id.clone()))
+        }
+        if count == 0 { caption(mut v,"none","No matching adapter installed. Check the catalog for this transport.") }
+    }
+    for a in s.adapters {
+        if a.id != s.selected { continue }
+        v.col("grant",card(mut v)) { v =>
+            heading(mut v,"heading","Allowed actions")
+            caption(mut v,"hint","Select each action you trust. Requests and bridge calls may change device state.")
+            for op in a.actions {
+                let chosen = s.only.contains(op.id)
+                v.row(op.id,ui.Box.row(10.0)) { v =>
+                    icon(mut v,if chosen {"checkmark.square.fill"} else {"square"},if chosen {GREEN} else {MUTED},16.0)
+                    mono(mut v,"action",op.id)
+                    mono(mut v,"op",operation(op))
+                }
+                v.on_click(.Toggle(op.id.clone()))
+            }
+            v.row("approve",ui.Box.row(10.0)) { v =>
+                caption(mut v,"tally","${s.only.len()} of ${a.actions.len()} selected")
+                button(mut v,"grant","Allow for one hour",true,.GrantAccess)
+            }
+        }
+    }
+}
+
+fn matches_endpoint(endpoint: str, transport: str) -> bool {
+    if endpoint.starts_with("tcp:") { return transport == "network" }
+    if endpoint.starts_with("serial:") { return transport == "serial" }
+    if endpoint.starts_with("usb:") { return transport == "usb" }
+    if endpoint.starts_with("ble:") || endpoint.split(":").len() == 6 { return transport == "ble" }
+    true
+}
+
+fn operation(op: Action) -> str {
+    if op.value.is_empty() { op.op.clone() } else { "${op.op}   ${std.json.encode(op.value)}" }
+}
+
+fn adapters(s: State, mut v: ui.View<Msg>) {
+    v.field("filter","Search by name, transport or capability",s.filter,input_style(mut v),|move t| .Filter(move t))
+    let term = std.text.ascii_lower_str(s.filter.trim())
+    let count = 0u64
+    for installed in [true,false] {
+        let items = if installed { s.adapters } else { s.catalog }
+        for a in items {
+            if !installed && has_adapter(s,a.id) { continue }
+            if !term.is_empty() && !std.text.ascii_lower_str(std.json.encode(a)).contains(term) { continue }
+            count += 1
+            v.col(a.id,card(mut v)) { v =>
+                v.row("heading",ui.Box.row(10.0)) { v =>
+                    heading(mut v,"name",a.name)
+                    badge(mut v,"transport",a.transport,MUTED)
+                    v.space()
+                    if !installed { button(mut v,"install","Install",false,.Install(a.id.clone())) }
+                    else if a.transport != "virtual" { button(mut v,"use","Use adapter",false,.Pick(a.id.clone())) }
+                }
+                caption(mut v,"version","${a.id}   ·   ${a.version}   ·   ${if installed {"Installed"} else {"Catalog"}}")
+                for op in a.actions {
+                    v.row(op.id,ui.Box.row(10.0)) { v =>
+                        mono(mut v,"action",op.id)
+                        mono(mut v,"op",operation(op))
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 { caption(mut v,"none","No adapters match this search.") }
+}
+
+fn has_adapter(s: State, id: str) -> bool {
+    for a in s.adapters { if a.id == id { return true } }
+    false
+}
+
+fn agent_setup(s: State, mut v: ui.View<Msg>) {
+    v.col("selection",card(mut v)) { v =>
+        heading(mut v,"heading","Choose connections for one agent")
+        caption(mut v,"help","Only the names selected here will be available through this MCP server.")
+        if s.grants.is_empty() { button(mut v,"new","Add device",true,.Go(.Pair)) }
+        for g in s.grants {
+            let checked = s.targets.contains(g.target)
+            v.row(g.target,ui.Box.row(10.0)) { v =>
+                icon(mut v,if checked {"checkmark.square.fill"} else {"square"},if checked {GREEN} else {MUTED},16.0)
+                heading(mut v,"name",g.target)
+                caption(mut v,"caps",std.text.join(g.capabilities,", "))
+            }
+            v.on_click(.Target(g.target.clone()))
+        }
+    }
+    if s.targets.is_empty() { return }
+    v.col("client",card(mut v)) { v =>
+        v.row("heading",ui.Box.row(10.0)) { v =>
+            heading(mut v,"title","MCP client configuration")
+            v.space()
+            button(mut v,"copy","Copy JSON",true,.Copy)
+        }
+        let json = config(s)
+        let formatted = std.json.format_pretty(json) ?? json.clone()
+        v.col("preview",ui.Box{gap:4.0,pad:ui.Insets.all(14.0),style:v.style(ui.Style{bg:.Some(rgb(BG)),radius:9.0})}) { v =>
+            let i = 0u64
+            for line in formatted.lines() {
+                mono(mut v,"line$i",line)
+                i += 1
+            }
+        }
+        caption(mut v,"hint","Merge this entry into the client’s MCP settings. Use a client that honors cwd.")
+        caption(mut v,"safety","A client with shell access can run owner commands independently.")
+    }
+}
+
+fn age(now: i64, then: i64) -> str {
+    if then >= now-59 { return "Just now" }
+    let minutes = (now-then)/60
+    if minutes < 60 { return "$minutes min ago" }
+    if minutes < 1440 { return "${minutes/60} hr ago" }
+    "${minutes/1440} d ago"
+}
+
+fn activity(s: State, mut v: ui.View<Msg>) {
+    v.col("log",card(mut v)) { v =>
+        heading(mut v,"heading","Recent successful calls")
+        caption(mut v,"privacy","Inputs, replies and device addresses stay out of this log.")
+        if s.events.is_empty() { caption(mut v,"none","No recent calls in this workspace.") }
+        for i in 0..s.events.len() {
+            let entry = s.events[i]
+            v.rect("separator$i",ui.Box{h:.Fixed(1.0),style:v.style(ui.Style{bg:.Some(rgb(LINE))})})
+            v.row("entry$i",ui.Box.row(12.0)) { v =>
+                icon(mut v,"checkmark.circle",GREEN,15.0)
+                v.col("details",ui.Box.col(4.0)) { v =>
+                    mono(mut v,"target","${entry.target}   /   ${entry.capability}")
+                    caption(mut v,"adapter",entry.adapter)
+                }
+                badge(mut v,"evidence",entry.evidence,MUTED)
+                v.text("age",age(s.now,entry.observed_at),face(mut v,MUTED,12.0,ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.row("root",ui.Box{h:.Fill,style:v.style(ui.Style{bg:.Some(rgb(BG))})}) { v =>
+        sidebar(s,mut v)
+        v.col("body",ui.Box{h:.Fill,gap:18.0,pad:ui.Insets.xy(30.0,26.0)}) { v =>
+            v.row("toolbar",ui.Box.row(10.0)) { v =>
+                v.text("title",title(s.page),face(mut v,TEXT,26.0,ui.FACE_SEMIBOLD))
+                if s.page == .Connections { badge(mut v,"count","${s.grants.len()} active",GREEN) }
+                v.space()
+                button(mut v,"reload","Refresh",false,.Reload)
+                if s.page == .Connections && !s.grants.is_empty() {
+                    button(mut v,"add","Add device",true,.Go(.Pair))
+                }
+            }
+            if !s.note.is_empty() {
+                v.text_box("notice",s.note,.Fill,.Hug,face(mut v,if s.failed {RED} else {GREEN},13.0,ui.FACE_SEMIBOLD))
+            }
+            v.scroll(title(s.page),ui.Box{h:.Fill,gap:14.0}) { v =>
+                match s.page {
+                    .Connections => connection_list(s,mut v)
+                    .Pair => pair(s,mut v)
+                    .Adapters => adapters(s,mut v)
+                    .Agents => agent_setup(s,mut v)
+                    .Activity => activity(s,mut v)
+                }
+            }
+        }
+    }
+}

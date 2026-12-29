@@ -1,0 +1,73 @@
+namespace bloodlink
+
+// A local, bounded history for the owner. Keep the wire payload, response,
+// endpoint and any SDK notes out of this type, including when rereading a file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ActivityRecord {
+    target: str
+    adapter: str
+    capability: str
+    evidence: str
+    observed_at: i64
+}
+
+priv const HISTORY_PATH: str = ".local/activity/history.json"
+
+priv fn valid_activity(row: ActivityRecord) -> bool {
+    connection_name(row.target) && valid_adapter_id(row.adapter) &&
+        registry_identifier(row.capability,true) && registry_identifier(row.evidence,true) &&
+        row.observed_at >= 0
+}
+
+priv fn recent_activity() -> Vec<ActivityRecord> needs { std.sys.Fs } {
+    if !sdk_dir(".local",false) || !sdk_dir(".local/activity",false) { return [] }
+    let .Ok(rows) = try std.json.decode<Vec<ActivityRecord>>(sdk_read(HISTORY_PATH,65536)) else { return [] }
+    if rows.len() > 100 { return [] }
+    for row in rows { if !valid_activity(row) { return [] } }
+    rows
+}
+
+fn activity(target: str) -> str needs { std.sys.Fs } {
+    if !target.is_empty() && !connection_name(target) { return "Error: use activity [@name]" }
+    let filtered = Vec.new<ActivityRecord>()
+    for row in move recent_activity() {
+        if target.is_empty() || row.target == target { filtered.push(move row) }
+    }
+    std.json.encode(filtered)
+}
+
+// A second writer, a disk error or a damaged log must never cause a completed
+// hardware operation to be retried. Publish a complete replacement or skip it.
+fn log_activity(target: str, adapter: str, capability: str, evidence: str, observed_at: i64) needs { std.sys.Fs } {
+    let entry = ActivityRecord { target: target.clone(), adapter: adapter.clone(),
+        capability: capability.clone(), evidence: evidence.clone(), observed_at }
+    if !valid_activity(entry) || !sdk_dir(".local",true) || !sdk_dir(".local/activity",true) { return }
+    let locked = std.sys.Fs.try_lock_path(HISTORY_PATH) ?? .None
+    let .Some(guard) = move locked else { return }
+    defer guard.release()
+    let rows: Vec<ActivityRecord> = [move entry]
+    for prior in move recent_activity() {
+        if rows.len() == 100 { break }
+        rows.push(move prior)
+    }
+    let _ = try std.sys.Fs.write_atomic(HISTORY_PATH,std.json.encode(rows))
+}
+
+test "activity keeps only the newest 100 successful named calls and filters by exact name" {
+    provide { std.sys.MemFs } {
+        assert activity("") == "[]"
+        log_activity("tcp:127.0.0.1:9999","meter","read","transport_reply",1)
+        assert activity("") == "[]"
+        assert activity("../desk").starts_with("Error:")
+        for i in 0..101i64 {
+            log_activity(if i == 100 {"@desk"} else {"@desktop"},"meter","sample.read","transport_reply",i)
+        }
+        let rows = recent_activity()
+        assert rows.len() == 100 && rows[0].observed_at == 100 && rows[99].observed_at == 1
+        let exact = std.json.decode<Vec<ActivityRecord>>(activity("@desk"))?
+        assert exact.len() == 1 && exact[0].capability == "sample.read"
+        std.sys.write_text(HISTORY_PATH,activity("@desk").replace("\"adapter\"","\"input\":\"private\",\"adapter\""))?
+        assert activity("") == "[]"
+    }
+}

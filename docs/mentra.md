@@ -11,30 +11,33 @@ Use a computer with Bluetooth enabled. Check for a powered controller, switch on
 Replace the sample selector with the address from your Linux scan or the full `ble:UUID` from macOS discovery. The grant is local, lasts one hour and covers all listed hardware reads on that target.
 
 ```sh
-target=AA:BB:CC:DD:EE:FF
-./bloodlink capabilities "$target"
-./bloodlink approve "$target"
-./bloodlink inspect "$target"
-./bloodlink invoke "$target" battery.read
-./bloodlink invoke "$target" status.read
-./bloodlink revoke
+target='ble:00000000-0000-0000-0000-000000000000'
+./bloodlink capabilities mentra-live
+./bloodlink connect glasses mentra-live "$target" --only device.inspect,battery.read,status.read
+./bloodlink capabilities @glasses
+./bloodlink invoke @glasses device.inspect
+./bloodlink invoke @glasses battery.read
+./bloodlink invoke @glasses status.read
+./bloodlink revoke @glasses
 ```
+
+To test with an agent, keep the connection active while you run `./bloodlink mcp @glasses`. Check `connections` and `capabilities` first. A tool call such as `{"action":"invoke","target":"@glasses","capability":"battery.read"}` should return `device_read` evidence. A capability listing only describes the grant. After revocation, the same call should fail.
 
 | Capability | Result | How the adapter checks it |
 |---|---|---|
-| `device.inspect` | BlueZ service UUIDs and characteristic flags | Locates the K900 command service and both required characteristics |
+| `device.inspect` | BLE service and characteristic checks | Locates the K900 command service and both required characteristics |
 | `battery.read` | `battery_percent`, `millivolts` | Accepts a successful `sr_batv` reply with percent 0–100 and a plausible voltage |
 | `status.read` | `ready`, `charging` | Checks the `sr_hrt` ready bit. A missing charging bit produces JSON null |
 
 ## Transport
 
-The adapter scans for five seconds and selects an address matching a recognized device name. Bluetooth names and addresses are selectors, not authentication. It checks for service `4860`, RX `70ff` with notifications and TX `71ff` with write support. Telemetry requires a GATT write to send the fixed read request. There is no API for arbitrary bytes or device settings.
+The adapter scans for up to 6.5 seconds on macOS or five seconds on Linux and checks that the selected peer has a recognized name. Bluetooth names and addresses are selectors, not authentication. It checks for service `4860`, RX `70ff` with notifications and TX `71ff` with write support. Telemetry requires a GATT write to send the fixed read request. There is no API for arbitrary bytes or device settings.
 
-Each read opens its own notification socket and checks the response path, packet framing, command and data. The request uses a two-byte big-endian length and retries with little-endian framing on timeout. The adapter closes its notification socket and asks BlueZ to disconnect if this call opened the connection.
+Each telemetry read subscribes to notifications and checks the response path, packet framing, command and data. The request uses a two-byte big-endian length and retries with little-endian framing on timeout. The adapter ends its subscription and requests disconnection for connections it opened.
 
 ## Troubleshooting and limits
 
-- If the list is empty, check that BlueZ can access the system bus. Scan again while the glasses are advertising.
+- Check Bluetooth access for the calling app in macOS System Settings under Privacy & Security. On Linux, check that BlueZ can access the system bus. Scan again while the glasses are advertising.
 - If a channel is busy, close other Bluetooth clients and wait for any previous call to finish.
 - If notifications time out, check that BlueZ supports AcquireNotify on the selected characteristic.
-- [SDK research notes](research/mentra-live.json) describe additional features. Camera, audio, media, firmware and settings operations remain outside the manifest.
+- Camera, audio, media, firmware and settings operations remain outside the manifest.

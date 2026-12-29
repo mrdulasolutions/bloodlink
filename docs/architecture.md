@@ -10,8 +10,11 @@ flowchart TD
   Registry --> Resolver
   Resolver --> Evaluator
   Resolver --> Permission
-  Permission --> USB[Linux sysfs]
-  Permission --> BLE[BlueZ]
+  Permission --> Connections[Named connections]
+  Connections --> Stream[Serial or TCP]
+  Stream --> Observation
+  Connections --> USB[Linux sysfs]
+  Connections --> BLE[BlueZ or CoreBluetooth]
   USB --> Observation
   BLE --> Observation
   Evaluator --> Observation
@@ -25,28 +28,32 @@ flowchart TD
 
 | Module | Contract |
 |---|---|
-| [CLI](../main.blood) and [MCP](../mcp_server.blood) | Explicit agent action list. Tool arguments cannot become executable command lines |
+| [CLI](../main.blood) and [MCP](../mcp_server.blood) | Explicit agent action list. Owner commands stay local and scoped servers check each requested name |
 | [Core](../core.blood) | Resolve targets, check grants, route operations, label evidence and save per-target observations |
+| [Connections](../connections.blood) | Bind local endpoints to a manifest digest, selected capabilities and a one-hour expiry |
+| [Streams](../stream.blood) and [sessions](../protocol.blood) | Exchange bounded frames over a serial port or TCP socket |
+| [Discovery](../discovery.blood) and [chat](../chat.blood) | Match public models, local endpoints and installed adapters |
+| [Desktop](../desktop/main.blood) and [activity](../activity.blood) | Manage grants and view local operation metadata |
 | [Registry](../registry.blood) | Validate schema 2 records, verify snapshots and load definitions by ID |
 | [SDK](../sdk.blood) | Run pure operations and fixture tests, retain research, invalidate stale attestations |
 | [USB](../usb.blood) and [onboarding](../onboarding.blood) | Inventory approved descriptors and create model drafts from a reviewed template |
-| [BLE](../ble.blood) and [system bus](../ble_bus.blood) | Address selection, characteristic checks, fixed telemetry requests and bounded notification handling |
+| [BLE](../ble.blood) with [BlueZ](../ble_bus.blood) or [CoreBluetooth](../mac_ble.blood) | Address selection, characteristic checks, fixed telemetry requests and bounded notification handling |
 | [Distribution](../distribution.blood) | Fetch pinned manifests and submit reviewed contributions over HTTPS |
 
 ### What a successful call proves
 
-A `computed` result is a pure transformation. A `fixture_passed` result matched caller-supplied expected output. A `device_read` result came through a hardware handler. None establishes that a whole device or firmware release is compatible.
+A `computed` result is a pure transformation. A `fixture_passed` result matched caller-supplied expected output. A `device_read` came through a USB or BLE handler. A `transport_reply` holds a received line, stream or binary frame. A `bridge_reply` holds the value decoded from a bridge response. None establishes that a whole device or firmware release is compatible.
 
 ### Extension boundary
 
-An adapter ID resolves a versioned list of capabilities. Each maps to one supported operation and value. An adapter can add new names and transformations without a recompile. Adding a new transport, a write operation or a privilege requires implementation and review of the Blood runtime. There is no arbitrary executable plugin loader.
+An adapter ID resolves a versioned list of capabilities. Each maps to one supported operation and value. An adapter can add new names and transformations without a recompile. A local owner can grant a fixed request or a named bridge call on serial or TCP. The [bridge contract](connections.md#bring-your-own-bridge) lets a separate driver implement its own protocol and input checks. Additional native transports and privileges require implementation and review of the Blood runtime. There is no arbitrary executable plugin loader.
 
 The SDK and registry source files are vendored in the runtime for a single-checkout build. Keep them aligned with the standalone repositories when changing a shared contract. The engine uses the Blood standard library and the locked HTTP, TLS, MCP and JSON-RPC packages. Blood calls BlueZ through the system D-Bus using libsystemd.
 
 ### Native boundaries
 
-The runtime launches no child processes. The [Blood acceptance harness](../tests/acceptance.blood) starts the compiled CLI and MCP server with an unusable executable search path. It verifies results with Blood JSON parsers. CI uses host tools to install the compiler, archive files and checksum the release.
+The CLI and MCP server perform transport operations directly. The desktop app launches the local CLI. The [Blood acceptance harness](../tests/acceptance.blood) starts the compiled CLI and MCP server with an unusable executable search path. It verifies results with Blood JSON parsers. CI uses host tools to install the compiler, archive files and checksum the release.
 
-The Bluetooth driver targets Linux x86-64. It binds the system bus and notification file descriptor operations declared in [package.blood](../package.blood). Keep these calls within the lifetime of their sd-bus connection and reply. A successful scan may include cached peers.
+Serial uses Blood bindings to POSIX termios and nonblocking file descriptors. TCP uses `std.sys.Net`. The Linux target includes the Bluetooth driver. The compiler removes BlueZ calls on macOS. The Linux driver binds the system bus and notification file descriptor operations declared in [package.blood](../package.blood). Keep these calls within the lifetime of their sd-bus connection and reply. A successful scan may include cached peers.
 
-The CLI supplies the HTTP client and environment to the distribution module. The MCP server receives neither. Blood 0.0.26 requires the HTTP package's declared Process capability during dependency resolution. The application calls the HTTP client directly. [Offline tests](../distribution_tests.blood) exercise catalog verification and a simulated GitHub contribution.
+The CLI supplies the HTTP client and environment to the distribution module. The development MCP server uses HTTP for public model research. Only local CLI commands can publish or update the catalog. Blood 0.0.26 requires the HTTP package's declared Process capability during dependency resolution. The application calls the HTTP client directly. [Offline tests](../distribution_tests.blood) exercise catalog verification and a simulated GitHub contribution.

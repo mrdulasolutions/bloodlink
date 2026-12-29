@@ -1,0 +1,88 @@
+namespace console
+
+// Resolve from the trusted installation, independent of Finder's working directory.
+fn workspace(path: str) -> str {
+    for suffix in ["/desktop/BloodLink.app/Contents/MacOS/BloodLink", "/desktop/BloodLink"] {
+        if path.ends_with(suffix) { return path[0..path.len()-suffix.len()].clone() }
+    }
+    ""
+}
+
+fn command(root: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("$root/bloodlink")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+fn cli(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    if root.is_empty() { return "Open BloodLink.app inside the desktop folder." }
+    let .Ok(out) = try std.sys.Process.run_status(command(root,args)) else {
+        return "Cannot start the BloodLink runtime. Keep the app inside the desktop folder."
+    }
+    if out.status != (.Code { code: 0 }) { return out.stderr.trim() }
+    out.stdout.trim()
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "BloodLink", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1024.0,710.0), min: .Some(ui.Size.new(880.0,605.0)) }
+        capacity: 2048
+    })
+    if s.scanning { sh.every("check", std.time.millis(50), .Tick) }
+    else { sh.every("refresh", std.time.seconds(20), .Tick) }
+}
+
+fn step(mut r: ui.app.Runner<ui.app.Main,Msg>, mut state: State) -> bool
+    needs { ui.WindowHost, std.sys.Process, std.sys.Clock } {
+    r.next(mut state,shell,|_,s,mut v| { draw(s,mut v) },
+        |mut s,move m,mut _| { on(mut s,move m) })
+}
+
+// Only the owner's scan button can start this process. Continue servicing window
+// events while discovery waits for the Bluetooth stack, including cancel/close.
+fn scan(mut r: ui.app.Runner<ui.app.Main,Msg>, mut s: State)
+    needs { ui.WindowHost, std.sys.Process, std.sys.Clock } {
+    if s.root.is_empty() { finish_scan(mut s,"Invalid app location."); return }
+    let .Ok(child) = try std.sys.spawn_io(command(s.root,["discover"]),std.sys.SpawnOptions.piped()) else {
+        finish_scan(mut s,"Cannot start discovery.")
+        return
+    }
+    child.close_stdin()
+    while s.scanning {
+        match try child.wait_within(1000000) {
+            .Ok(.Some(_)) => {
+                let .Ok(out) = try child.close() else { finish_scan(mut s,"Discovery failed."); return }
+                if out.status == (.Code {code:0}) { finish_scan(mut s,out.stdout) }
+                else { finish_scan(mut s,out.stderr) }
+                return
+            }
+            .Ok(.None) => { if !step(mut r,mut s) { break } }
+            .Err(_) => { finish_scan(mut s,"Discovery timed out."); break }
+        }
+    }
+    child.abort()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let root = workspace(std.sys.Process.self_path() ?? "")
+        let s = State { root: move root }
+        refresh(mut s)
+        let r = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer r.close()
+        while step(mut r,mut s) {
+            if r.open_error_count() > 0 { return 2 }
+            if s.scanning { scan(mut r,mut s); r.invalidate_all() }
+            if s.copy && !s.targets.is_empty() {
+                s.copy = false
+                let ok = ui.WindowHost.clipboard_write(r.window_handle(ui.app.MAIN),config(s)) == 1
+                s.note = if ok { "MCP configuration copied." } else { "Could not write to the clipboard." }
+                s.failed = !ok
+                r.invalidate_all()
+            }
+        }
+        if r.open_error_count() > 0 { 2 } else { 0 }
+    }
+}

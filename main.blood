@@ -1,9 +1,9 @@
 namespace bloodlink
 
 fn agent_actions(scoped: bool) -> Vec<str> {
-    let names: Vec<str> = ["connections","capabilities","invoke","verify","inspect","profile"]
+    let names: Vec<str> = ["connections","capabilities","invoke","verify","session","inspect","profile"]
     if !scoped {
-        for key in ["add","research","discover","onboard","draft","devices","registry","permissions","workflow","loop","demo","mentra","status"] {
+        for key in ["add","research","discover","onboard","draft","devices","registry","workflow","loop","demo"] {
             names.push(key.clone())
         }
     }
@@ -26,7 +26,7 @@ fn execute(req:Request)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os
 
 fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.4 | A device runtime for agents
+        return r#"BloodLink 0.5 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
   research "PUBLIC MODEL"                  Search GitHub without discovery
@@ -44,7 +44,8 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   loop TARGET [CAPABILITY INPUT EXPECTED]   Observe and plan development
   inspect TARGET | profile TARGET           Read metadata or last observation
   workflow TARGET                           Plan an offline adapter task
-  approve SELECTOR | permissions            Legacy USB or Mentra grant
+  activity [@NAME]                          Recent successful operations, without values
+  session @NAME STEPS_JSON                  Run up to 16 serial or TCP operations
   sdk --help | registry --help              Develop or distribute adapters
   search [TERM] | install ID_OR_FILE [SHA256]
   update | publish FILE [--submit]          Sync or contribute via GitHub
@@ -52,12 +53,12 @@ Usage: bloodlink COMMAND [ARGUMENTS]
 Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.4.0"}
+    if cmd=="--version" {return "BloodLink 0.5.0"}
     if cmd=="doctor" {
         let drivers: Vec<str> = ["serial","tcp","bridge"]
         if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
         if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live") }
-        return "{\"version\":\"0.4.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+        return "{\"version\":\"0.5.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
     }
     if cmd=="connect" && args.len()==2 && args[1]=="--help" {
         return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
@@ -75,10 +76,14 @@ Example for the simulated lamp, replacing PORT with the number printed by lamp-s
     }
     if cmd=="connect" {return connect_device(args)?}
     if cmd=="revoke" && args.len()==2 {return revoke_connection(args[1])?}
-    if cmd=="approve" && args.len()==2 {return permission(args[1])?}
+    if cmd=="activity" && args.len()<=2 { return activity(args.get_cloned(1) ?? "") }
+    if cmd=="session" {
+        if args.len()!=3 { return "Error: session @NAME STEPS_JSON" }
+        return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args[2].clone()})
+    }
     if cmd=="revoke" && args.len()==1 {
         for target in connection_targets()? { let _=revoke_connection(target)? }
-        return permission("")?
+        return r#"{"revoked":"all"}"#
     }
     if cmd=="sdk" {return sdk(args.slice(1,args.len()).view_of())}
     if cmd=="registry" && args.len()>1 {return registry_command(args.slice(1,args.len()))?}
@@ -108,5 +113,5 @@ pub fn main()->u8 fails {std.sys.IoError} {
 }
 
 test "only the local CLI can change permissions and install adapters" {
-    for s in ["connect","approve","revoke","publish","install","update","sdk","shell"] {assert !allowed(s)}
+    for s in ["connect","approve","revoke","publish","install","update","sdk","shell","activity","permissions","mentra","status"] {assert !allowed(s)}
 }

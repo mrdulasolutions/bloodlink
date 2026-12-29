@@ -18,36 +18,23 @@ test "an exact USB model and port identify one device with no raw USB access" {
 test "BLE addresses and manifest IDs are distinct selectors" {
     assert ble_address("AA:BB:CC:DD:EE:FF")
     assert !ble_address("AA:BB:CC:DD:EE:FF;cmd")
-    assert driver("free-form")=="free-form"
-    assert driver("usb:abcd:1234:1-2")=="linux-usb"
+    assert mac_selector("ble:12345678-1234-1234-1234-123456789abc")
+    assert !mac_selector("ble:12345678-1234-1234-1234-123456789abg")
+    assert !mac_selector("ble:12345678-1234-1234-1234-123456789abc;cmd")
+    assert !valid_adapter_id("usb:abcd:1234:1-2")
 }
 
-test "invalid selector cannot create a grant" {
-    provide {std.sys.MemFs, std.sys.Clock.Fixed} {
-        assert permission("../bad")?.starts_with("Error:")
-        assert grant().target==""
-        let _=permission("AA:BB:CC:DD:EE:FF")?
-        assert grant().expires==3600
-        let _=permission("")?
-        assert grant().target==""
-    }
-}
-
-test "USB admission binds the exact selector, limits fields and honors revocation" {
-    provide {std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle} {
-        let dir = "/sys/bus/usb/devices/1-2"
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.write_text("$dir/idVendor","1234")?
-        std.sys.write_text("$dir/idProduct","ab45")?
-        std.sys.write_text("$dir/product","Desk Sensor")?
-        let target = "usb:1234:ab45:1-2"
-        let op = Operation{id:"model.read", op:"usb.field", value:"product"}
-        assert run_op("test",op,target)?.starts_with("Error:")
-        let _ = permission(target)?
-        assert run_op("test",op,target)? == "\"Desk Sensor\""
-        assert run_op("test",op,"usb:1234:ab45:1-3")?.starts_with("Error:")
-        let _ = permission("")?
-        assert run_op("test",op,target)?.starts_with("Error:")
+test "old device grants cannot authorize live access or implicit hardware targets" {
+    provide {std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle, SerialPort, std.os.Libc, std.sys.Net.Live} {
+        std.sys.Fs.make_dir_all(".local")?
+        std.sys.write_text(".local/permission.json",r#"{"target":"AA:BB:CC:DD:EE:FF","expires":3600}"#)?
+        for target in ["","AA:BB:CC:DD:EE:FF","usb:1234:5678:1-3","@missing"] {
+            assert perform(Request {action:"invoke",target:target.clone(),capability:"battery.read"})?.starts_with("Error:")
+        }
+        for op in ["ble.battery","usb.field","binary.request","line.stream","bridge.call"] {
+            assert offline_call(Operation {id:"sample.read",op:op.clone(),value:""},"").contains("approved @name")
+        }
+        assert connections()?=="[]"
     }
 }
 
