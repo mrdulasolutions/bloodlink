@@ -1,0 +1,299 @@
+namespace bloodlink
+
+// Linux BlueZ adapter. D-Bus snapshots and calls are typed via busctl.
+// A single bluetoothctl process owns the per-request notification socket.
+@derive(std.Json)
+struct BlePeer { name: str, address: str }
+struct BleTarget { path: str, connected: bool, peer: BlePeer }
+
+priv fn ble_run(cmd: std.sys.Command) -> str needs { std.sys.Process } {
+    let answer: std.Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match move answer {
+        .Some(out) => out.stdout,
+        .None => "Error: BlueZ call failed",
+    }
+}
+
+priv fn ble_objects() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("busctl")
+    cmd.timeout_ns = 4000000000
+    for arg in ["--system", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"] {
+        cmd.args.push(arg.clone())
+    }
+    ble_run(cmd)
+}
+
+priv fn ble_digit(b: u8) -> u8 {
+    let c = std.text.ascii_lower(b)
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 255 }
+}
+
+priv fn ble_valid(address: str) -> bool {
+    if address.len() != 17 { return false }
+    for i in 0..17u64 {
+        if i % 3 == 2 {
+            if address.byte(i) != 58 { return false }
+        } else if ble_digit(address.byte(i)) > 15 { return false }
+    }
+    true
+}
+
+priv fn ble_targets(data: str) -> Vec<BleTarget> fails { std.json.Bad } {
+    let objects = std.json.Cursor.new(data).field("data")?.index(0)?
+    let targets = Vec.new<BleTarget>()
+    while objects.next_field()? is .Some(field) {
+        let .Some(dev) = field.value.get_field("org.bluez.Device1")? else { continue }
+        let address = dev.field("Address")?.field("data")?.as_str()?
+        let .Some(label) = dev.get_field("Name")? else { continue }
+        let name = label.field("data")?.as_str()?
+        let normalized = std.text.ascii_lower_str(name)
+        if !ble_valid(address) || !(normalized.starts_with("mentra_live") || normalized.starts_with("xyble_") || name == "Xy_A") { continue }
+        let connected = dev.field("Connected")?.field("data")?.as_bool()?
+        let path = std.text.from_utf8_slice(field.key_raw) ?? ""
+        targets.push(BleTarget { path: move path, connected, peer: BlePeer { name: move name, address: move address } })
+    }
+    targets
+}
+
+priv fn ble_scan() -> Vec<BleTarget> needs { std.sys.Process } {
+    let cmd = std.sys.command("bluetoothctl")
+    cmd.timeout_ns = 7500000000
+    for arg in ["--timeout", "5", "scan", "le"] { cmd.args.push(arg.clone()) }
+    let _ = ble_run(cmd)
+    ble_targets(ble_objects()) ?? Vec.new<BleTarget>()
+}
+
+pub fn ble_devices() -> str needs { std.sys.Process } {
+    let peers = Vec.new<BlePeer>()
+    for target in move ble_scan() { peers.push(move target.peer) }
+    std.json.encode(peers)
+}
+
+pub fn ble_read(address: str, action: str) -> str needs { std.sys.Process } {
+    if !ble_valid(address) { return "Error: bad address" }
+    if action != "battery.read" && action != "status.read" && action != "inspect" {
+        return "Error: unsupported action"
+    }
+    for target in move ble_scan() {
+        if target.peer.address == std.text.ascii_upper_str(address) {
+            if !target.connected && ble_op(target.path, "Connect").starts_with("Error:") { return "Error: could not connect" }
+            let result = ble_connected(target.path, action) ?? "Error: notification transport unavailable"
+            if !target.connected { let _ = ble_op(target.path, "Disconnect") }
+            return result
+        }
+    }
+    "Error: not found"
+}
+
+@derive(std.Json)
+struct BleCharacteristic {
+    uuid: str,
+    service: str,
+    properties: Vec<str>
+}
+
+struct BleChannels {
+    rx: str,
+    tx: str,
+    services: Vec<str>,
+    attributes: Vec<BleCharacteristic>
+}
+
+priv fn ble_channels(data: str, path: str) -> BleChannels fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data).field("data")?.index(0)?
+    let objects = root
+    let found = BleChannels {
+        rx: "",
+        tx: "",
+        services: Vec.new<str>(),
+        attributes: Vec.new<BleCharacteristic>()
+    }
+    while objects.next_field()? is .Some(field) {
+        let attr = std.text.from_utf8_slice(field.key_raw) ?? ""
+        if !attr.starts_with("$path/service") { continue }
+        if field.value.get_field("org.bluez.GattService1")? is .Some(service) {
+            found.services.push(service.field("UUID")?.field("data")?.as_str()?)
+        }
+        let .Some(ch) = field.value.get_field("org.bluez.GattCharacteristic1")? else { continue }
+        let uuid = ch.field("UUID")?.field("data")?.as_str()?
+        let parent = ch.field("Service")?.field("data")?.as_str()?
+        if !attr.starts_with("$parent/char") { continue }
+        let svc = root.field(parent)?.field("org.bluez.GattService1")?
+        let service = svc.field("UUID")?.field("data")?.as_str()?
+        let flags = ch.field("Flags")?.field("data")?.decode<Vec<str>>()?
+        found.attributes.push(BleCharacteristic {
+            uuid: uuid.clone(),
+            service: service.clone(),
+            properties: flags.clone()
+        })
+        if service != "00004860-0000-1000-8000-00805f9b34fb" { continue }
+        if uuid == "000070ff-0000-1000-8000-00805f9b34fb" && flags.contains("notify") { found.rx = attr.clone() }
+        if uuid == "000071ff-0000-1000-8000-00805f9b34fb" && flags.contains("write") { found.tx = attr.clone() }
+    }
+    found
+}
+
+priv fn ble_op(path: str, verb: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("busctl")
+    cmd.timeout_ns = 16000000000
+    for arg in ["--system", "call", "org.bluez", path.clone(), "org.bluez.Device1", verb.clone()] { cmd.args.push(arg.clone()) }
+    ble_run(cmd)
+}
+
+priv fn ble_query(tx: str, status: bool, little: bool) -> str needs { std.sys.Process } {
+    // Only these two JSON messages may be transmitted. The K900 frame has a
+    // two-byte payload length; try legacy BE first and LE on response timeout.
+    let raw = if status {r#"{"C":"cs_hrt","B":""}"#} else {r#"{"C":"cs_batv","V":1,"B":""}"#}
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("##0")
+    if little { bytes.push_u16_le(raw.len().to_u16()) } else { bytes.push_u16_be(raw.len().to_u16()) }
+    bytes.push_str(raw)
+    bytes.push_byte(36)
+    bytes.push_byte(36)
+    let cmd = std.sys.command("busctl")
+    cmd.timeout_ns = 5000000000
+    for arg in ["--system", "call", "org.bluez", tx.clone(), "org.bluez.GattCharacteristic1", "WriteValue", "aya{sv}", "${bytes.len()}"] { cmd.args.push(arg.clone()) }
+    for b in bytes.view_of() { cmd.args.push("$b") }
+    for arg in ["1", "type", "s", "request"] { cmd.args.push(arg.clone()) }
+    ble_run(cmd)
+}
+
+priv fn ble_parse(body: [u8], status: bool) -> str fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(body)
+    let code = msg.field("C")?.as_str()?
+    if msg.u64_or("S", 0)? != 0 { return "" }
+    let data = msg.field("B")?
+    if status && code == "sr_hrt" {
+        let ready = data.field("ready")?.as_u64()?
+        if ready > 1 { return "" }
+        let charge = data.u64_or("charg", 2)?
+        let charging = if charge == 1 { "true" } else if charge == 0 { "false" } else { "null" }
+        return "{\"ready\":${ready==1},\"charging\":$charging}"
+    }
+    if !status && code == "sr_batv" {
+        let level = data.field("pt")?.as_u64()?
+        let voltage = data.field("vt")?.as_u64()?
+        if level <= 100 && voltage > 0 && voltage < 6000 {
+            return "{\"battery_percent\":$level,\"millivolts\":$voltage}"
+        }
+    }
+    ""
+}
+
+priv fn ble_frame(bytes: [u8], status: bool) -> str {
+    if bytes.len() < 7 { return "" }
+    for i in 0..(bytes.len()-6) {
+        if bytes[i] != 35 || bytes[i+1] != 35 || bytes[i+2] != 48 { continue }
+        let a = bytes[i+3].to_u64()
+        let b = bytes[i+4].to_u64()
+        for size in [a*256+b, b*256+a] {
+            let end = i+5+size
+            if end+2 <= bytes.len() && bytes[end] == 36 && bytes[end+1] == 36 {
+                let result = ble_parse(bytes[i+5..end], status) ?? ""
+                if !result.is_empty() { return result }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ble_decode(text: str, rx: str, status: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let active = false
+    for line in text.replace("\r", "\n").lines() {
+        if line.ends_with(" Notification:") {
+            active = line.ends_with("$rx Notification:")
+        } else if active && line.starts_with("  ") {
+            let parts = line.trim().split(" ")
+            for part in parts {
+                if part.len() != 2 { break }
+                let hi = ble_digit(part.byte(0))
+                let lo = ble_digit(part.byte(1))
+                if hi > 15 || lo > 15 { break }
+                bytes.push_byte(hi*16+lo)
+            }
+        }
+    }
+    ble_frame(bytes.view_of(), status)
+}
+
+priv fn ble_session(mut ctl: std.sys.IoChild, channels: BleChannels, status: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    // AcquireNotify delivers hexdumps over a dedicated socket. Always select
+    // by the complete BlueZ object path to avoid another peripheral's UUID.
+    let rx = channels.rx.clone()
+    ctl.write_all("menu gatt\nselect-attribute $rx\nacquire-notify\n")?
+    let output = std.bytes.Bytes.new()
+    while output.len() < 65536 {
+        if ctl.read_stdout_within(mut output, 3000000000)? == 0 { return "Error: bluetoothctl disconnected" }
+        let text = output.to_str() ?? ""
+        if text.contains("AcquireNotify success:") { break }
+        if text.contains("Failed to acquire notify") { return "Error: notifications busy" }
+    }
+    if output.len() >= 65536 { return "Error: no notification channel" }
+    for little in [false, true] {
+        output.clear()
+        let sent = ble_query(channels.tx, status, little)
+        if sent.starts_with("Error:") { return "Error: GATT query failed" }
+        while output.len() < 65536 {
+            if (ctl.read_stdout_within(mut output, 4000000000) ?? 0) == 0 { break }
+            let result = ble_decode(output.to_str() ?? "", rx, status)
+            if !result.is_empty() { return result }
+        }
+    }
+    "Error: no matching telemetry response"
+}
+
+priv fn ble_connected(path: str, action: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    // BlueZ often returns from Connect before service enumeration completes.
+    for _ in 0..50 {
+        if (try ble_channels(ble_objects(), path)) is .Ok(channels) {
+            if !channels.rx.is_empty() && !channels.tx.is_empty()
+                && (std.path.parent(channels.rx) ?? "") == (std.path.parent(channels.tx) ?? "") {
+                if action == "inspect" {
+                    let services = std.json.encode(channels.services)
+                    let attrs = std.json.encode(channels.attributes)
+                    return "{\"model\":\"Mentra Live\",\"transport\":\"ble\",\"services\":$services,\"characteristics\":$attrs}"
+                }
+                let cmd = std.sys.command("bluetoothctl")
+                cmd.timeout_ns = 20000000000
+                let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                    stdin: .Pipe,
+                    stdout: .Capture,
+                    stderr: .Null,
+                    own_group: true,
+                    reset_sigpipe: true
+                })?
+                let answer = ble_session(mut child, channels, action == "status.read") ?? "Error: bluetoothctl notification timeout"
+                std.sys.IoChild.abort(move child)
+                return answer
+            }
+        }
+        let sleep = std.sys.command("sleep")
+        sleep.args.push("0.15")
+        sleep.timeout_ns = 1000000000
+        let _ = ble_run(sleep)
+    }
+    "Error: Mentra service or characteristic missing"
+}
+
+test "BLE discovery tolerates anonymous advertisements alongside supported peers" {
+    let raw = r#"{"data":[{"/dev0":{"org.bluez.Device1":{"Address":{"data":"11:11:11:11:11:11"}}},"/dev1":{"org.bluez.Device1":{"Name":{"data":"Mentra_Live_DEMO"},"Address":{"data":"AA:BB:CC:DD:EE:FF"},"Connected":{"data":false}}}}]}"#
+    let peers = ble_targets(raw)?
+    assert peers.len() == 1
+    assert peers[0].peer.address == "AA:BB:CC:DD:EE:FF"
+    assert !ble_valid("AA:BB:CC:DD:EE:FF\nquit")
+}
+
+test "BLE typed telemetry ignores mismatched messages and invalid measurements" {
+    let heartbeat = r#"{"C":"sr_hrt","B":{"ready":1}}"#
+    assert ble_parse(heartbeat, true)? == r#"{"ready":true,"charging":null}"#
+    assert ble_parse(heartbeat, false)?.is_empty()
+    assert ble_parse(r#"{"C":"sr_batv","B":{"pt":130,"vt":4200}}"#, false)?.is_empty()
+}
+
+test "BLE notification decoding validates framing and source" {
+    let data = "] /attr Notification:\r  23 23 30 00 2d 7b 22 43 22 3a 22 73 72 5f 62 61  text\r  74 76 22 2c 22 53 22 3a 30 2c 22 42 22 3a 7b 22  text\r  76 74 22 3a 34 30 37 36 2c 22 70 74 22 3a 38 33  text\r  7d 7d 24 24  end"
+    assert ble_decode(data,"/attr", false) == r#"{"battery_percent":83,"millivolts":4076}"#
+    assert ble_decode(data, "/other", false).is_empty()
+    assert ble_decode(data.replace("30 00 2d", "30 00 03"), "/attr", false).is_empty()
+}

@@ -1,0 +1,19 @@
+namespace bloodlink
+
+// Generate a model-level draft. No port, product string or serial number goes into the fixture.
+fn usb_draft(slug: str) -> str needs { std.sys.Fs } {
+    let path = ".local/sdk/$slug"
+    if !valid_adapter_id(slug) { return "Error: invalid USB adapter ID" }
+    if std.sys.Fs.exists(path) ?? true { return sdk_next(slug) }
+    if !sdk_dir(".local",true) || !sdk_dir(".local/sdk",true) || (try std.sys.Fs.create_dir_mode(path,448)).is_err() {
+        return "Error: cannot prepare a private SDK workspace"
+    }
+    let raw = sdk_read("examples/usb/manifest.json",16384).replace("desk-inventory",slug)
+    let fixtures = sdk_read("examples/usb/fixtures.json",65536)
+    let .Some(a) = parse_adapter(raw) else { return "Error: missing USB template" }
+    if a.id != slug || sdk_conform(a,fixtures).starts_with("Error:") { return "Error: inconsistent USB template" }
+    if !sdk_write("$path/manifest.json",raw) || !sdk_write("$path/fixtures.json",fixtures) {
+        return "Error: cannot write draft"
+    }
+    sdk_next(slug)
+}

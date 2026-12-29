@@ -1,0 +1,150 @@
+namespace bloodlink
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub action: str
+    pub target: str = ""
+    pub capability: str = ""
+    pub input: str = ""
+    pub expected: str = ""
+}
+
+@derive(std.Json)
+struct Grant {
+    target: str
+    expires: i64
+}
+
+fn epoch() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+fn grant() -> Grant needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.read_text(".local/permission.json") ?? ""
+    if (try std.json.decode<Grant>(raw)) is .Ok(g) {
+        if g.expires > epoch() { return move g }
+    }
+    Grant { target:"",expires:0 }
+}
+
+fn ble_address(s:str)->bool {
+    let fields=s.split(":")
+    if fields.len()!=6 { return false }
+    for f in fields { if !usb_hex(f,2) { return false } }
+    true
+}
+
+fn driver(target:str)->str {
+    if target.starts_with("usb:") { return "linux-usb" }
+    if ble_address(target) { return "mentra-live" }
+    target.clone()
+}
+
+fn permission(target:str) -> str needs {std.sys.Clock,std.sys.Fs} fails {std.sys.IoError} {
+    if target.starts_with("usb:") {
+        if usb_lookup(target)?.starts_with("Error:") { return "Error: no matching USB device" }
+    } else if !target.is_empty() && !ble_address(target) {
+        return "Error: use a USB selector or a Bluetooth address from devices"
+    }
+    let g=Grant {target:target.clone(),expires:if target.is_empty() {0} else {epoch()+3600}}
+    let raw=std.json.encode(g)
+    std.sys.Fs.make_dir_all(".local")?
+    std.sys.write_text(".local/permission.json",raw)?
+    move raw
+}
+
+fn inventory()->str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+    let usb=std.json.encode(usb_list("/sys/bus/usb/devices")?)
+    let ble=ble_devices()
+    let devices=if ble.starts_with("Error:") {std.json.encode(ble)} else {ble.clone()}
+    let installed=std.json.encode(list_adapters()?)
+    "{\"usb\":${usb},\"ble\":${devices},\"adapters\":${installed}}"
+}
+
+fn run_op(target:str, operation:Operation, input:str)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    let op=operation.op
+    if op=="literal" || op=="number.scale" || op=="text.prefix" {
+        let value=virtual_call(op,operation.value,input)
+        if value.starts_with("Error:") { return move value }
+        return std.json.encode(value)
+    }
+    if op=="usb.field" {
+        if !input.starts_with("usb:") || grant().target!=input {return "Error: supply an approved USB selector as input"}
+        let info=usb_lookup(input)?
+        if info.starts_with("Error:") {return move info}
+        let field=sdk_usb_field(operation.value,info)
+        if field.starts_with("Error:") {return move field}
+        return std.json.encode(field)
+    }
+    if target.is_empty() || grant().target!=target { return "Error: locally approve the exact device selector first" }
+    if op=="usb.describe" && target.starts_with("usb:") { return usb_lookup(target)? }
+    if !ble_address(target) { return "Error: a Bluetooth address is required" }
+    if op=="ble.battery" { return ble_read(target,"battery.read") }
+    if op=="ble.status" { return ble_read(target,"status.read") }
+    if op=="ble.inspect" { return ble_read(target,"inspect") }
+    "Error: unsupported operation"
+}
+
+fn perform(req:Request)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let cmd=req.action
+    if cmd=="permissions" { return std.json.encode(grant()) }
+    if cmd=="devices" { return inventory()? }
+    if cmd=="registry" { return std.json.encode(list_adapters()?) }
+    if cmd=="demo" { return perform(Request{action:"loop",target:"demo-sensor",capability:"temperature.read",input:"235",expected:"23.5"})? }
+    let target=if req.target.is_empty() {grant().target} else {req.target.clone()}
+    if target.is_empty() { return "Error: choose a target from devices or registry" }
+    let id=driver(target)
+    if !valid_adapter_id(id) { return "Error: invalid selector" }
+    if cmd=="workflow" && !target.starts_with("usb:") && !bundled_adapter(id) { return sdk_next(id) }
+    let .Some(a)=load_adapter(id)? else { return "Error: no installed adapter. Try sdk scaffold with a new ID." }
+    if cmd=="capabilities" { return std.json.encode(a) }
+    let hardware=target!=id
+    let slug=if target.starts_with("usb:") {
+        let pieces=target.split(":")
+        if pieces.len()!=4 || !usb_hex(pieces[1],4) || !usb_hex(pieces[2],4) { return "Error: malformed USB selector" }
+        "usb-${pieces[1]}-${pieces[2]}"
+    } else {id.clone()}
+    if cmd=="workflow" {
+        if bundled_adapter(slug) { return sdk_step(slug,"review","","Review declared operations or scaffold a new ID for extensions.") }
+        return sdk_next(slug)
+    }
+    if cmd=="profile" {
+        if !hardware && a.transport=="usb" {return "Error: inspect the approved physical selector instead"}
+        if (hardware || a.transport=="usb") && grant().target!=target { return "Error: missing device permission" }
+        let old=std.sys.Fs.read_text(".local/profiles/${registry_digest(target)}.json") ?? ""
+        if old.is_empty() {return "Error: no saved observation for this target"}
+        let saved=std.json.Cursor.new(old).field("target")?.as_str()?
+        if saved!=target { return "Error: inspect this target first" }
+        return move old
+    }
+    let capability=if cmd=="mentra" {"battery.read"} else if cmd=="status" {"status.read"} else if req.capability.is_empty() && hardware {"device.inspect"} else {req.capability.clone()}
+    if capability.is_empty() {
+        if cmd=="inspect" { return std.json.encode(a) }
+        return "Error: specify a capability. See capabilities TARGET"
+    }
+    for op in a.actions {
+        if op.id==capability {
+            let value=run_op(target,op,req.input)?
+            if value.starts_with("Error:") {return move value}
+            let matched=!req.expected.is_empty() && value==std.json.encode(req.expected)
+            if !req.expected.is_empty() && !matched { return "Error: observed output differs from expected value" }
+            if cmd=="verify" && !hardware && req.expected.is_empty() { return "Error: supply an expected result to verify a virtual action" }
+            let proof=if hardware || op.op=="usb.field" {"device_read"} else if matched {"fixture_passed"} else {"computed"}
+            let record="{\"target\":${std.json.encode(target)},\"adapter\":${std.json.encode(id)},\"capability\":${std.json.encode(capability)},\"evidence\":${std.json.encode(proof)},\"value\":${value},\"observed_at\":${epoch()}}"
+            if op.op!="usb.field" && (cmd=="loop" || cmd=="inspect" || cmd=="verify") {
+                std.sys.Fs.make_dir_all(".local/profiles")?
+                std.sys.write_text(".local/profiles/${registry_digest(target)}.json",record)?
+            }
+            if cmd=="loop" {
+                let next=if target.starts_with("usb:") {
+                    usb_draft(slug)
+                } else if bundled_adapter(id) && !std.sys.Fs.exists(".local/sdk/$slug/manifest.json")? {
+                    sdk_step(slug,"review",capability,"Compare the observation with the device contract. Use a new adapter ID for extensions.")
+                } else {sdk_next(slug)}
+                if next.starts_with("Error:") { return move next }
+                return "{\"observation\":${record},\"next\":${next}}"
+            }
+            return move record
+        }
+    }
+    "Error: capability not declared for this target"
+}

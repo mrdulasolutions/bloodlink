@@ -1,19 +1,21 @@
-PYTHON := .venv/bin/python
-
-.PHONY: setup build test live
-setup:
-	uv venv --allow-existing --python 3.13 .venv
-	uv pip sync --python $(PYTHON) --require-hashes requirements.lock
+.PHONY: build test live bundle setup
 
 build:
 	blood check
 	blood build --opt 1
 
+setup:
+	blood --version
+	blood check
+
 test: build
 	blood test
-	$(PYTHON) -m unittest
-	$(PYTHON) -m unittest discover -s examples/mentra-events
-	$(PYTHON) smoke.py
+	sh tests/acceptance.sh
 
-live: test
-	$(PYTHON) smoke.py --live
+live: build
+	./bloodlink loop
+
+bundle: test
+	mkdir -p dist
+	tar -czf dist/bloodlink-linux-x86_64.tar.gz bloodlink bloodlink-mcp catalog examples skills schemas README.md docs REGISTRY.md WORKFLOW.md SECURITY.md CONTRIBUTING.md CHANGELOG.md .mcp.json
+	cd dist && sha256sum bloodlink-linux-x86_64.tar.gz > SHA256SUMS

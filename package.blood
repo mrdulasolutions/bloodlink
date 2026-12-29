@@ -1,6 +1,6 @@
 Package {
     name: "bloodlink"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bloodlink.main"
     deps: [Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "mcp", source: .Blood }]
 }

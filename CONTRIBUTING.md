@@ -1,22 +1,14 @@
-# Contributing to bloodlink
+# Contribute to BloodLink
 
-[Runtime](https://github.com/mrdulasolutions/bloodlink) · [SDK](https://github.com/mrdulasolutions/bloodlink-sdk) · [Registry](https://github.com/mrdulasolutions/bloodlink-registry)
+Choose the [SDK](https://github.com/mrdulasolutions/bloodlink-sdk) for new draft operations or test tooling, the [registry](https://github.com/mrdulasolutions/bloodlink-registry) for public definitions, and this repository for runtime behavior.
 
-Choose the runtime for live device behavior, the SDK for drafting and testing, and the registry for public catalog entries. The runtime bundles compatible copies of the SDK and registry helpers. When changing a shared interface, link the corresponding updates and test both checkouts.
+## Develop an adapter
 
-## Before opening a pull request
+1. Follow [the SDK cycle](WORKFLOW.md) using a new ID. Include known-good, boundary and malformed inputs.
+2. Check the [manifest contract](REGISTRY.md), test the adapter and verify the exact output through CLI and MCP. Describe physical testing separately.
+3. Review all fields with `./bloodlink publish path/to/manifest.json`. The preview stays local.
+4. To publish a new ID, run the same command with `--submit`. This requires Git identity, GitHub HTTPS push access and an authenticated gh CLI. It can create a fork and public branch, then opens a pull request with the validated manifest and rebuilt index. Add evidence to the PR. A failed PR request may leave a public branch. Existing IDs require a manual version review.
 
-Follow the [setup guide](README.md) in a clean checkout. Use a topic branch and run the same checks as [CI](.github/workflows/checks.yml).
+## Change the engine
 
-```sh
-make setup
-make test
-```
-
-Explain the supported device and transport. Include synthetic fixtures, failure behavior and a permission review. For hardware changes, describe which reads you verified and what remains untested. Run `make live` only with a device you have permission to use.
-
-Review `git diff --cached` before pushing. Replace real addresses, recordings and device logs with synthetic data. Do not commit .local, credentials, access grants, virtual environments or private device profiles.
-
-## Review
-
-Describe the user-visible change, the tests you ran and any remaining limitations. Link related pull requests in the other repos. Keep security reports private using [these instructions](SECURITY.md).
+Read the [architecture](docs/architecture.md) and run `make test`. Use a clean workspace. Include a regression test, a permission review and any migration steps. The [acceptance suite](tests/acceptance.sh) installs adapters after compilation, checks results through both interfaces and rejects tampered definitions. Keep changes to shared Blood files synchronized with companion repos. Review all staged changes for private data and follow [security guidance](SECURITY.md).

@@ -1,0 +1,73 @@
+namespace bloodlink
+
+// Read kernel-exported descriptors only. No serial numbers, raw endpoints or USB writes.
+@derive(std.Json)
+pub struct UsbInfo {
+    pub target: str
+    pub vendor_id: str
+    pub product_id: str
+    pub product: str
+    pub interfaces: std.Vec<str>
+}
+
+fn usb_hex(s:str, width:u64) -> bool {
+    if s.len()!=width { return false }
+    for b in s.chars() {
+        if !((b>=48 && b<=57) || (b>=97 && b<=102) || (b>=65 && b<=70)) { return false }
+    }
+    true
+}
+
+fn usb_port(s:str)->bool {
+    if s.is_empty() || s.len()>48 || !s.contains("-") || s.contains("..") { return false }
+    for b in s.chars() {
+        if (b<48 || b>57) && b!=45 && b!=46 { return false }
+    }
+    true
+}
+
+fn usb_field(path:str)->str needs {std.sys.Fs} {
+    let value: std.Option<str> = try std.sys.Fs.read_text(path)
+    if value is .Some(s) { return s.trim() }
+    ""
+}
+
+fn usb_list(root:str)->std.Vec<UsbInfo> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let out=std.Vec.new<UsbInfo>()
+    if !std.sys.Fs.exists(root)? { return move out }
+    let entries=std.sys.Fs.list(root)?
+    for file in entries {
+        if usb_port(file.name) {
+            let path="${root}/${file.name}"
+            let vendor=usb_field("${path}/idVendor")
+            let product=usb_field("${path}/idProduct")
+            if usb_hex(vendor,4) && usb_hex(product,4) {
+                let classes=std.Vec.new<str>()
+                for intf in entries {
+                    if intf.name.starts_with("${file.name}:") {
+                        let cls=usb_field("${root}/${intf.name}/bInterfaceClass")
+                        if usb_hex(cls,2) && !classes.contains(cls) { classes.push(move cls) }
+                    }
+                }
+                out.push(UsbInfo {
+                    target:"usb:${vendor}:${product}:${file.name}",
+                    vendor_id:move vendor, product_id:move product,
+                    product:usb_field("${path}/product"), interfaces:move classes
+                })
+            }
+        }
+    }
+    move out
+}
+
+fn usb_lookup(target:str)->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    for info in usb_list("/sys/bus/usb/devices")? {
+        if info.target==target { return std.json.encode(info) }
+    }
+    "Error: USB device absent or changed. Run devices again."
+}
+
+test "port and descriptor validation" {
+    assert usb_port("1-2.1") && !usb_port("../etc") && !usb_port("1-2:1.0")
+    assert usb_hex("10AF",4) && !usb_hex("zzzz",4)
+}

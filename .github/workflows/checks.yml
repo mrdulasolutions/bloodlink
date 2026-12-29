@@ -10,9 +10,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
       - name: Install the pinned Blood compiler
         run: |
           curl --fail --location --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
@@ -21,10 +18,11 @@ jobs:
           mkdir compiler
           tar xzf blood.tar.gz -C compiler
           dirname "$(find "$PWD/compiler" -name blood -type f -print -quit)" >> "$GITHUB_PATH"
-      - name: Build and test without hardware
+      - name: Test the native CLI and MCP from an isolated workspace
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --require-hashes -r requirements.lock
           blood --version
-          make test
-          ./bloodlink search mentra
+          make bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodlink-linux-x86_64
+          path: dist/
