@@ -1,0 +1,213 @@
+namespace bloodlink
+
+// A candidate is evidence for the owner's review. Discovery never opens an endpoint.
+@derive(std.Json)
+struct Candidate {
+    id: str
+    source: str
+    @std.Json(rename:"match") reason: str
+    capabilities: Vec<str>
+    @std.Json(omit_empty:true) observations: Vec<ObservedAction> = []
+}
+
+@derive(std.Json)
+struct ObservedAction { capability: str, evidence: str, observed_at: i64 }
+
+@derive(std.Json)
+struct Discovered {
+    target: str
+    transport: str
+    source: str
+    model: str
+    model_id: str = ""
+    interfaces: Vec<str> = []
+    candidates: Vec<Candidate> = []
+    candidate_count: u64 = 0
+}
+
+@derive(std.Json)
+struct Discovery {
+    devices: Vec<Discovered>
+    catalog_valid: bool
+    live_verified: bool = false
+    @std.Json(omit_empty:true) bluetooth_error: str = ""
+}
+
+// Public model numbers are strictly four hex digits. Never include product labels,
+// serial numbers, device paths or Bluetooth names in model IDs or research hints.
+priv fn set_usb_model(mut device: Discovered, vendor: str, product: str) {
+    if !usb_hex(vendor,4) || !usb_hex(product,4) { return }
+    let vid = std.text.ascii_lower_str(vendor)
+    let pid = std.text.ascii_lower_str(product)
+    device.model_id = "${device.transport}-$vid-$pid"
+    device.model = "USB $vid:$pid"
+}
+
+priv fn serial_device(target: str) -> Discovered needs { std.sys.Fs } {
+    let name = target[7..target.len()]
+    let label = if name.starts_with("ttyACM") || name.starts_with("cu.usbmodem") { "USB modem serial port" }
+        else if name.starts_with("ttyUSB") || name.starts_with("cu.usbserial") { "USB serial port" }
+        else if name.starts_with("rfcomm") { "Bluetooth serial port" } else { "Serial port" }
+    let device = Discovered { target:target.clone(), transport:"serial", source:"port_name", model:label }
+    // Linux USB serial interfaces can sit below several driver-specific subdirectories.
+    // Resolve the kernel symlink, then walk a bounded number of ancestors inside sysfs.
+    let path = std.sys.Fs.resolve("/sys/class/tty/$name/device") ?? ""
+    for _ in 0..6 {
+        if !path.starts_with("/sys/devices/") { break }
+        let cls = usb_field("$path/bInterfaceClass")
+        if usb_hex(cls,2) && !device.interfaces.contains(cls) { device.interfaces.push(move cls) }
+        set_usb_model(mut device,usb_field("$path/idVendor"),usb_field("$path/idProduct"))
+        if !device.model_id.is_empty() { device.source = "sysfs"; break }
+        path = std.path.parent(path) ?? ""
+    }
+    device
+}
+
+fn advertised_device(peer: BlePeer) -> Discovered {
+    let known = ble_supported(peer.name,peer.address)
+    Discovered {
+        target:peer.address.clone(), transport:"ble", source:if mac_selector(peer.address) { "corebluetooth" } else { "bluez" },
+        model:if known { "Mentra Live advertisement" } else { "Bluetooth peer" },
+        model_id:if known { "mentra-live" } else { "" }
+    }
+}
+
+// A specific selector narrows discovery to its own transport. A supplied TCP
+// address is just syntax-checked. There is no address traversal or port scan.
+priv fn endpoints(target: str, model: str, mut bluetooth_error: str) -> Vec<Discovered> needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock } fails { std.sys.IoError } {
+    let found = Vec.new<Discovered>()
+    if tcp_address(target).is_some() {
+        found.push(Discovered { target:target.clone(), transport:"network", source:"owner", model:"TCP endpoint" })
+        return found
+    }
+    if target.is_empty() || target.starts_with("usb:") {
+        for item in move usb_list("/sys/bus/usb/devices")? {
+            if !target.is_empty() && item.target != target { continue }
+            let d = Discovered { target:move item.target, transport:"usb", source:"sysfs", model:"USB device",
+                interfaces:move item.interfaces }
+            set_usb_model(mut d,item.vendor_id,item.product_id)
+            if same_product(model,item.product) { d.model = model.clone() }
+            found.push(move d)
+        }
+    }
+    if target.is_empty() || target.starts_with("serial:") {
+        for port in serial_list() {
+            if target.is_empty() || port == target { found.push(serial_device(port)) }
+        }
+    }
+    if mac_selector(target) && !(std.os.target() is .MacOs) {
+        bluetooth_error = "Error: a ble:UUID selector requires macOS. Use discover on this host."
+    } else if ble_valid(target) && !(std.os.target() is .Linux) {
+        bluetooth_error = "Error: a BlueZ address requires Linux. Use discover on this host."
+    } else if target.is_empty() || mac_selector(target) || ble_valid(target) {
+        let peers = Vec.new<BlePeer>()
+        let status = ble_search(mut peers,false)
+        if status.starts_with("Error:") { bluetooth_error = move status; return found }
+        for peer in peers {
+            if target.is_empty() || std.text.ascii_upper_str(peer.address) == std.text.ascii_upper_str(target) {
+                let d = advertised_device(peer)
+                if same_product(model,peer.name) { d.model = model.clone() }
+                found.push(move d)
+            }
+        }
+    }
+    found
+}
+
+fn canonical_usb_id(id: str) -> bool {
+    let parts = id.split("-")
+    parts.len() == 3 && (parts[0] == "usb" || parts[0] == "serial") &&
+        usb_hex(parts[1],4) && usb_hex(parts[2],4)
+}
+
+fn match_candidate(mut device: Discovered, a: Adapter, source: str) {
+    if a.transport != device.transport { return }
+    if device.transport == "ble" && device.model_id != a.id { return }
+    if canonical_usb_id(a.id) && device.model_id != a.id { return }
+    let caps = Vec.new<str>()
+    for op in a.actions {
+        if op.op == "number.scale" || op.op == "literal" || op.op == "text.prefix" { continue }
+        caps.push(op.id.clone())
+    }
+    if caps.is_empty() { return }
+    let reason = if a.transport == "ble" { "advertisement" }
+        else if device.model_id == a.id { "model_id" }
+        else if a.transport == "usb" { "descriptor" } else { "transport" }
+    device.candidate_count += 1
+    let candidate = Candidate { id:a.id.clone(), source:source.clone(), reason, capabilities:move caps }
+    // Keep model-specific results ahead of generic transport matches even in large catalogs.
+    device.candidates.insert_top_k(move candidate, 24, |x,y| {
+        let x_specific = x.reason == "model_id" || x.reason == "advertisement"
+        let y_specific = y.reason == "model_id" || y.reason == "advertisement"
+        if x_specific != y_specific { return x_specific }
+        if x.source != y.source { return x.source == "installed" }
+        x.id < y.id
+    })
+}
+
+@derive(std.Json)
+struct PreviousRead { target: str, adapter: str, capability: str, evidence: str, observed_at: i64 }
+
+// Only summarize replies from the currently authorized endpoint and pinned
+// adapter. Never copy a saved value, alias or profile path into discovery.
+priv fn add_observations(mut devices: Vec<Discovered>) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    for target in connection_targets()? {
+        let .Some(route) = resolve_connection(target)? else { continue }
+        let profile = sdk_read(".local/profiles/${route.profile_key}.json",32768)
+        let .Ok(read) = try std.json.decode<PreviousRead>(profile) else { continue }
+        if read.target != target || read.adapter != route.adapter.id { continue }
+        if read.evidence != "device_read" && read.evidence != "transport_reply" && read.evidence != "bridge_reply" { continue }
+        if sdk_find(route.adapter,read.capability) == route.adapter.actions.len() { continue }
+        for i in 0..devices.len() {
+            if devices[i].target != route.endpoint { continue }
+            for j in 0..devices[i].candidates.len() {
+                let c = devices[i].candidates[j]
+                if c.source == "installed" && c.id == read.adapter {
+                    devices[i].candidates[j].observations.push(ObservedAction {
+                        capability:read.capability.clone(), evidence:read.evidence.clone(), observed_at:read.observed_at
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn discovery_report(target: str) -> Discovery needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    discovery_for(target,"")?
+}
+
+// A device label can confirm an exact local hint. Only the owner's public
+// model is copied into results. A label cannot authorize or select a driver.
+fn discovery_for(target: str, model: str) -> Discovery needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let bluetooth_error = ""
+    let devices = endpoints(target,model,mut bluetooth_error)?
+    let dir = active_catalog()?
+    let installed = Set.new<str>()
+    for a in list_adapters()? {
+        let _ = installed.insert(a.id.clone())
+        for i in 0..devices.len() { match_candidate(mut devices[i],a,"installed") }
+    }
+    if !dir.is_empty() {
+        for item in std.sys.Fs.list(dir)? {
+            if item.name == "index.json" { continue }
+            let .Some(a) = parse_adapter(registry_text("$dir/${item.name}",16384)?) else { continue }
+            if installed.contains(a.id) { continue }
+            for i in 0..devices.len() { match_candidate(mut devices[i],a,"catalog") }
+        }
+    }
+    add_observations(mut devices)?
+    Discovery { devices:move devices, catalog_valid:!dir.is_empty(), bluetooth_error:move bluetooth_error }
+}
+
+fn discover(target: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let result = discovery_report(target)?
+    if !target.is_empty() && result.devices.is_empty() {
+        if !result.bluetooth_error.is_empty() { return move result.bluetooth_error }
+        return "Error: invalid or absent endpoint. Use discover or supply tcp:IP:PORT."
+    }
+    std.json.encode(result)
+}

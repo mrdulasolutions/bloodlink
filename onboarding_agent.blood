@@ -1,0 +1,108 @@
+namespace bloodlink
+
+@derive(std.Json)
+struct Research {
+    query: str
+    task: str
+    needs_public_model: bool
+}
+
+// Only model-level, code-generated tokens may go into a suggested web query.
+// If the endpoint has no public identity, ask for it instead of guessing.
+fn public_research(d: Discovered) -> Research {
+    if canonical_usb_id(d.model_id) {
+        let parts = d.model_id.split("-")
+        return Research {
+            query:"USB VID ${parts[1]} PID ${parts[2]} manufacturer protocol manual",
+            task:"Check the vendor documentation. A USB converter can identify the interface without identifying the attached device. Confirm model, firmware, framing and side effects with the owner.",
+            needs_public_model:false
+        }
+    }
+    if d.model_id == "mentra-live" {
+        return Research { query:"Mentra Live Bluetooth protocol SDK", needs_public_model:false,
+            task:"Confirm the advertised model with the owner and compare its documented services with the adapter before requesting access." }
+    }
+    Research { query:"", needs_public_model:true,
+        task:"Ask the owner for a public make and model or a protocol manual. Use only public model terms in searches. Keep addresses, port names, raw labels, captures and private notes local." }
+}
+
+priv fn first_step(d: Discovered) -> str {
+    if d.transport == "ble" && d.model_id.is_empty() {
+        return sdk_step("","driver","","No direct driver matches this peer. Identify its public protocol and use a reviewed bridge or implement a Blood driver before requesting live access.")
+    }
+    if !d.candidates.is_empty() {
+        let best = d.candidates[0]
+        if best.reason == "model_id" || best.reason == "advertisement" {
+            return sdk_step(best.id,"review","","Inspect the candidate manifest and check model and firmware support with the owner. Installation and connection require local review.")
+        }
+        return sdk_step("","research","","Review candidate operations and verify protocol compatibility. A matching transport alone is insufficient. For missing actions, prepare a draft with independent fixtures.")
+    }
+    sdk_step("","research","","Verify the protocol, units and safe actions from a primary source. Prepare a draft and fixtures or identify the required driver.")
+}
+
+priv fn prepare_template(d: Discovered, id: str) -> str needs { std.sys.Fs } {
+    if canonical_usb_id(id) && d.model_id != id { return "Error: model ID does not match selected endpoint" }
+    if d.transport == "ble" { return "Error: BLE needs a reviewed driver or a bridge. Run onboard TARGET without a draft ID." }
+    let path = ".local/sdk/$id"
+    if !(std.sys.Fs.exists(path) ?? true) {
+        let created = if d.transport == "usb" { usb_draft(id) } else { sdk_scaffold(id,d.transport) }
+        if created.starts_with("Error:") { return move created }
+    }
+    if !sdk_dir(".local",false) || !sdk_dir(".local/sdk",false) || !sdk_dir(path,false) {
+        return "Error: missing or unsafe draft directory"
+    }
+    if parse_adapter(sdk_read("$path/manifest.json",16384)) is .Some(a) {
+        if a.transport != d.transport { return "Error: existing draft uses another transport. Choose a new ID." }
+    }
+    sdk_next(id)
+}
+
+// No network lookup, device I/O, installation or grant. Existing drafts are
+// checked in place. The agent can submit a different implementation via draft.
+fn onboard(target: str, id: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    if target.is_empty() { return "Error: choose an endpoint with discover first" }
+    if !id.is_empty() && (!valid_adapter_id(id) || bundled_adapter(id) || load_adapter(id)?.is_some()) {
+        return "Error: choose a valid non-installed draft ID"
+    }
+    let report = discovery_report(target)?
+    if !report.bluetooth_error.is_empty() { return move report.bluetooth_error }
+    if report.devices.is_empty() { return "Error: invalid or absent endpoint. Run discover again." }
+    let d = report.devices[0]
+    let next = if id.is_empty() { first_step(d) } else { prepare_template(d,id) }
+    if next.starts_with("Error:") { return move next }
+    let fixtures = if id.is_empty() { "null" } else {
+        let check = sdk(["test",id.clone()])
+        if check.starts_with("Error:") { "{\"passed\":false,\"mode\":\"offline\",\"error\":${std.json.encode(check)}}" }
+        else { move check }
+    }
+    let hint = if d.transport == "ble" { "Use only an approved driver or bridge. Do not send exploratory commands." }
+        else { "Use draft with target = a fresh public ID, input = manifest JSON, expected = fixtures JSON. Or provide a draft ID to onboard for an offline template. Keep endpoint details out of both files." }
+    "{\"model\":${std.json.encode(d.model)},\"transport\":${std.json.encode(d.transport)},\"catalog_valid\":${report.catalog_valid},\"candidates\":${std.json.encode(d.candidates)},\"research\":${std.json.encode(public_research(d))},\"draft_hint\":${std.json.encode(hint)},\"fixtures\":$fixtures,\"next\":$next,\"live_verified\":false}"
+}
+
+// The development MCP tool can submit a whole offline draft, never an arbitrary
+// path or executable. Validate every byte before creating the private workspace.
+fn propose_draft(id: str, manifest: str, fixtures: str) -> str needs { std.sys.Fs } {
+    if !valid_adapter_id(id) || bundled_adapter(id) { return "Error: expected a fresh, non-reserved draft ID" }
+    if fixtures.len() > 65536 { return "Error: fixtures must fit in 64 KiB" }
+    let .Some(a) = parse_adapter(manifest) else { return "Error: invalid manifest, review the adapter contract" }
+    if a.id != id { return "Error: draft ID and manifest ID differ" }
+    let checked = sdk_conform(a,fixtures)
+    if checked.starts_with("Error:") { return move checked }
+    let path = ".local/sdk/$id"
+    for file in [path.clone(),".local/registry/$id.json","catalog/$id.json",".local/catalog/$id.json"] {
+        if std.sys.Fs.exists(file) ?? true { return "Error: ID already exists. Use a new ID to preserve existing work." }
+    }
+    if !sdk_dir(".local",true) || !sdk_dir(".local/sdk",true) ||
+       (try std.sys.Fs.create_dir_mode(path,448)).is_err() {
+        return "Error: cannot create a private draft directory"
+    }
+    if !sdk_write("$path/manifest.json",manifest) || !sdk_write("$path/fixtures.json",fixtures) {
+        return "Error: could not finish writing draft. Inspect the private draft directory before retrying."
+    }
+    let plan = sdk_plan(a,manifest,fixtures)
+    let digest = registry_digest(manifest)
+    let cases = registry_digest(fixtures)
+    "{\"draft\":\"$path\",\"manifest_sha256\":\"$digest\",\"fixtures_sha256\":\"$cases\",\"fixtures\":$checked,\"next\":$plan,\"owner_review_required\":true}"
+}

@@ -9,7 +9,7 @@ priv fn ble_digit(b: u8) -> u8 {
     if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 255 }
 }
 
-priv fn ble_valid(address: str) -> bool {
+fn ble_valid(address: str) -> bool {
     if address.len() != 17 { return false }
     for i in 0..17u64 {
         if i % 3 == 2 {
@@ -19,40 +19,58 @@ priv fn ble_valid(address: str) -> bool {
     true
 }
 
-priv fn ble_supported(name: str, address: str) -> bool {
+fn ble_supported(name: str, address: str) -> bool {
     let normalized = std.text.ascii_lower_str(name)
-    ble_valid(address) && (normalized.starts_with("mentra_live") || normalized.starts_with("xyble_") || name == "Xy_A")
+    (ble_valid(address) || mac_selector(address)) &&
+        (normalized.starts_with("mentra_live") || normalized.starts_with("xyble_") || name == "Xy_A")
 }
 
-priv fn ble_scan(bus: u64) -> Vec<BleTarget> needs { BlueBus, std.sys.Clock } {
+priv fn ble_scan(bus: u64, supported_only: bool, mut scanning: bool) -> Vec<BleTarget> needs { BlueBus, std.sys.Clock } {
     let active = Vec.new<str>()
     for obj in move blue_objects(bus) {
         if obj.iface == "org.bluez.Adapter1" && blue_op(bus, obj.path, .Filter) && blue_op(bus, obj.path, .Scan) {
             active.push(move obj.path)
         }
     }
-    if !active.is_empty() { std.sys.Clock.sleep(std.time.seconds(5)) }
+    scanning = !active.is_empty()
+    if scanning { std.sys.Clock.sleep(std.time.seconds(5)) }
     let snapshot = blue_objects(bus)
     for path in active { let _ = blue_op(bus, path, .Stop) }
     let targets = Vec.new<BleTarget>()
     for obj in move snapshot {
-        if obj.iface != "org.bluez.Device1" || !ble_supported(obj.name, obj.address) { continue }
+        if obj.iface != "org.bluez.Device1" || !ble_valid(obj.address) { continue }
+        if supported_only && !ble_supported(obj.name, obj.address) { continue }
         let peer = BlePeer {name: move obj.name, address: move obj.address}
         targets.push(BleTarget { path: move obj.path, connected: obj.connected, peer: move peer })
     }
     targets
 }
 
-pub fn ble_devices() -> str needs { BlueBus, std.sys.Clock } {
+fn ble_search(mut peers: Vec<BlePeer>, supported_only: bool) -> str needs { BlueBus, MacBle, std.sys.Clock } {
+    if std.os.target() is .MacOs { return mac_search(mut peers,supported_only,"","") }
+    if !(std.os.target() is .Linux) { return "Error: Bluetooth discovery requires macOS or Linux" }
     let bus = 0u64
-    if BlueBus.connect(mut bus) < 0 { return "[]" }
+    if BlueBus.connect(mut bus) < 0 { return "Error: system bus unavailable" }
     defer blue_close(bus)
-    let peers = Vec.new<BlePeer>()
-    for target in move ble_scan(bus) { peers.push(move target.peer) }
+    let scanning = false
+    let targets = ble_scan(bus,supported_only,mut scanning)
+    if !scanning { return "Error: no active BlueZ scan. Check Bluetooth power and permissions." }
+    for target in move targets { peers.push(move target.peer) }
     std.json.encode(peers)
 }
 
-pub fn ble_read(address: str, action: str) -> str needs { BlueBus, std.sys.Clock } {
+pub fn ble_devices() -> str needs { BlueBus, MacBle, std.sys.Clock } {
+    let peers = Vec.new<BlePeer>()
+    ble_search(mut peers,true)
+}
+
+pub fn ble_read(address: str, action: str) -> str needs { BlueBus, MacBle, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        if !mac_selector(address) { return "Error: use the macOS BLE selector from discovery" }
+        let peers = Vec.new<BlePeer>()
+        return mac_search(mut peers,true,address,action)
+    }
+    if !(std.os.target() is .Linux) { return "Error: Bluetooth requires Linux with BlueZ" }
     if !ble_valid(address) { return "Error: bad address" }
     if action != "battery.read" && action != "status.read" && action != "inspect" {
         return "Error: unsupported action"
@@ -60,7 +78,8 @@ pub fn ble_read(address: str, action: str) -> str needs { BlueBus, std.sys.Clock
     let bus = 0u64
     if BlueBus.connect(mut bus) < 0 { return "Error: system bus unavailable" }
     defer blue_close(bus)
-    for target in move ble_scan(bus) {
+    let scanning = false
+    for target in move ble_scan(bus,true,mut scanning) {
         if target.peer.address == std.text.ascii_upper_str(address) {
             if !target.connected && !blue_op(bus, target.path, .Connect) { return "Error: could not connect" }
             let result = ble_connected(bus, target.path, action)
@@ -68,7 +87,7 @@ pub fn ble_read(address: str, action: str) -> str needs { BlueBus, std.sys.Clock
             return result
         }
     }
-    "Error: not found"
+    if scanning { "Error: not found" } else { "Error: no active BlueZ scan. Check Bluetooth power and permissions." }
 }
 
 @derive(std.Json)
@@ -108,7 +127,7 @@ priv fn ble_channels(objects: Vec<BlueObject>, path: str) -> BleChannels {
     found
 }
 
-priv fn ble_query(status: bool, little: bool) -> std.bytes.Bytes {
+fn ble_query(status: bool, little: bool) -> std.bytes.Bytes {
     // Only these two JSON messages may be transmitted. The K900 frame has a
     // two-byte payload length; try legacy BE first and LE on response timeout.
     let raw = if status {r#"{"C":"cs_hrt","B":""}"#} else {r#"{"C":"cs_batv","V":1,"B":""}"#}
@@ -142,7 +161,7 @@ priv fn ble_parse(body: [u8], status: bool) -> str fails { std.json.Bad } {
     ""
 }
 
-priv fn ble_frame(bytes: [u8], status: bool) -> str {
+fn ble_frame(bytes: [u8], status: bool) -> str {
     if bytes.len() < 7 { return "" }
     for i in 0..(bytes.len()-6) {
         if bytes[i] != 35 || bytes[i+1] != 35 || bytes[i+2] != 48 { continue }

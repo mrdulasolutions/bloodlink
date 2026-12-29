@@ -1,0 +1,164 @@
+namespace bloodlink
+
+fn discovery_manifest(id: str, transport: str, operation: str, value: str) -> str {
+    std.json.encode(Adapter { schema:2, id:id.clone(), version:"1.0.0", name:"Synthetic", transport:transport.clone(),
+        actions:[Operation { id:"sample.read", op:operation.clone(), value:value.clone() }] })
+}
+
+test "discovery prioritizes a canonical USB model, deduplicates installed IDs and keeps private data local" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
+        let path = "/sys/bus/usb/devices/1-9"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.make_dir_all("$path:1.0")?
+        std.sys.write_text("$path/idVendor","ABCD")?
+        std.sys.write_text("$path/idProduct","1001")?
+        std.sys.write_text("$path/product","PRIVATE_OWNER")?
+        std.sys.write_text("$path/serial","DO_NOT_SHARE")?
+        std.sys.write_text("$path:1.0/bInterfaceClass","03")?
+        let target = "usb:ABCD:1001:1-9"
+        std.sys.Fs.make_dir_all("catalog")?
+        for key in ["usb-abcd-1001","usb-0000-1111","any-label"] {
+            let raw = discovery_manifest(key,"usb","usb.field","product")
+            std.sys.write_text("catalog/$key.json",raw)?
+        }
+        let _ = rebuild_index("catalog")?
+        let _ = install_definition(discovery_manifest("any-label","usb","usb.field","product"),"")?
+        let _ = install_definition(discovery_manifest("fake","usb","literal","test"),"")?
+        let report = discovery_report(target)?
+        assert report.catalog_valid && report.devices.len() == 1
+        let device = report.devices[0]
+        assert device.model_id == "usb-abcd-1001" && device.interfaces.contains("03")
+        assert device.candidates.len() == 2
+        assert device.candidates[0].id == "usb-abcd-1001" && device.candidates[0].source == "catalog"
+        assert device.candidates[1].id == "any-label" && device.candidates[1].source == "installed"
+        let plan = onboard(target,"")?
+        assert !plan.contains(target) && !plan.contains("PRIVATE_OWNER") && !plan.contains("DO_NOT_SHARE")
+        assert plan.contains("VID abcd PID 1001") && plan.contains("\"stage\":\"review\"")
+        assert !std.sys.Fs.exists(".local/sdk")?
+        std.sys.write_text("catalog/index.json","{}")?
+        let bad = discovery_report(target)?
+        assert !bad.catalog_valid && bad.devices[0].candidates.len() == 1
+    }
+}
+
+test "serial discovery walks kernel parents, not private port names or endpoint data" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
+        let name = "ttyUSB99"
+        let usb = "/sys/devices/usb1/1-4"
+        std.sys.Fs.make_dir_all("/dev")?
+        std.sys.write_text("/dev/$name","private-capture")?
+        std.sys.Fs.make_dir_all("/sys/class/tty/$name")?
+        std.sys.Fs.make_dir_all("$usb/1-4:1.0/$name")?
+        std.sys.write_text("$usb/idVendor","CAFE")?
+        std.sys.write_text("$usb/idProduct","DEAD")?
+        std.sys.write_text("$usb/1-4:1.0/bInterfaceClass","ff")?
+        std.sys.Fs.symlink("$usb/1-4:1.0/$name","/sys/class/tty/$name/device")?
+        let report = discovery_report("serial:$name")?
+        assert report.devices.len() == 1 && report.devices[0].model_id == "serial-cafe-dead"
+        assert report.devices[0].interfaces.contains("ff")
+        let plan = onboard("serial:$name","serial-cafe-dead")?
+        assert plan.contains("VID cafe PID dead") && plan.contains("\"passed\":true")
+        assert !plan.contains("ttyUSB99") && !plan.contains("private-capture")
+        assert !std.sys.Fs.read_text(".local/sdk/serial-cafe-dead/manifest.json")?.contains(name)
+        assert onboard("serial:$name","serial-cafe-0000")?.starts_with("Error:")
+    }
+}
+
+test "Bluetooth advertisements are hints, unknown peers never match a model-specific driver" {
+    let address = "AA:BB:CC:DD:EE:FF"
+    let unknown = advertised_device(BlePeer { name:"private-name", address:address.clone() })
+    let known = advertised_device(BlePeer { name:"Mentra_Live_private-name", address:address.clone() })
+    let .Some(a) = parse_adapter(discovery_manifest("mentra-live","ble","ble.battery","")) else { assert false; return }
+    match_candidate(mut unknown,a,"installed")
+    match_candidate(mut known,a,"installed")
+    assert unknown.candidates.is_empty() && known.candidates[0].reason == "advertisement"
+    assert public_research(unknown).query.is_empty()
+    assert !public_research(known).query.contains(address)
+    assert !std.json.encode(known).contains("private-name")
+}
+
+test "TCP onboarding creates an offline draft only when named, retests edits and rejects unsafe selectors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
+        let target = "tcp:192.0.2.19:8374"
+        let report = discovery_report(target)?
+        assert report.devices.len() == 1 && report.devices[0].source == "owner" && !report.live_verified
+        let plan = onboard(target,"")?
+        assert plan.contains("\"needs_public_model\":true") && !plan.contains("192.0.2.19")
+        assert onboard(target,"../device")?.starts_with("Error:")
+        assert onboard("","meter")?.starts_with("Error:")
+        assert discover("tcp:100.0.0.1:0")?.starts_with("Error:")
+        assert discover("serial:../../bad")?.starts_with("Error:")
+        assert !std.sys.Fs.exists(".local")?
+        let started = onboard(target,"meter")?
+        assert started.contains("\"stage\":\"research\"") && started.contains("\"passed\":true")
+        let folder = ".local/sdk/meter"
+        assert !std.sys.Fs.read_text("$folder/manifest.json")?.contains("192.0.2.19")
+        std.sys.write_text("$folder/fixtures.json","[]")?
+        let next = onboard(target,"meter")?
+        assert next.contains("\"stage\":\"test\"") && next.contains("\"passed\":false")
+        assert std.sys.Fs.read_text("$folder/fixtures.json")? == "[]"
+        assert !std.sys.Fs.exists(".local/connections")? && !std.sys.Fs.exists(".local/registry")?
+    }
+}
+
+test "only active matching profiles provide historical evidence and values stay out of discovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
+        let target = "tcp:127.0.0.1:9010"
+        let _ = install_definition(discovery_manifest("probe","network","line.read",""),"")?
+        let _ = connect_device(["connect","bench","probe",target.clone()])?
+        let .Some(route) = resolve_connection("@bench")? else { assert false; return }
+        std.sys.Fs.make_dir_all(".local/profiles")?
+        let profile = r#"{"target":"@bench","adapter":"probe","capability":"sample.read","value":"PRIVATE_VALUE","evidence":"transport_reply","observed_at":1}"#
+        std.sys.write_text(".local/profiles/${route.profile_key}.json",profile)?
+        let current = discover(target)?
+        assert current.contains("transport_reply") && !current.contains("PRIVATE_VALUE") && !current.contains("@bench")
+        assert !discover("tcp:127.0.0.1:9011")?.contains("transport_reply")
+        let _ = revoke_connection("@bench")?
+        assert !discover(target)?.contains("transport_reply")
+    }
+}
+
+test "agent proposals reject malformed drafts before writing and never install or replace a draft" {
+    provide { std.sys.MemFs } {
+        let raw = discovery_manifest("probe","network","line.read","")
+        let cases = r#"[{"action":"sample.read","input":"42\r\n","expected":"42"}]"#
+        assert propose_draft("../bad",raw,cases).starts_with("Error:")
+        assert propose_draft("probe",raw.replace("line.read","shell"),cases).starts_with("Error:")
+        assert propose_draft("other",raw,cases).starts_with("Error:")
+        assert propose_draft("probe",raw,cases.replace("42\\r","99\\r")).starts_with("Error:")
+        assert !std.sys.Fs.exists(".local")?
+        let answer = propose_draft("probe",raw,cases)
+        let result = std.json.Cursor.new(answer)
+        assert result.field("fixtures")?.field("passed")?.as_bool()?
+        assert result.field("manifest_sha256")?.as_str()? == registry_digest(raw)
+        assert result.field("fixtures_sha256")?.as_str()? == registry_digest(cases)
+        assert result.field("owner_review_required")?.as_bool()?
+        assert result.field("next")?.field("stage")?.as_str()? == "research"
+        assert !result.field("next")?.field("live_allowed")?.as_bool()?
+        assert propose_draft("probe",raw.replace("1.0.0","1.1.0"),cases).starts_with("Error:")
+        assert std.sys.Fs.read_text(".local/sdk/probe/manifest.json")? == raw
+        assert std.sys.Fs.read_text(".local/sdk/probe/fixtures.json")? == cases
+        assert !std.sys.Fs.exists(".local/connections")? && !std.sys.Fs.exists(".local/registry")?
+    }
+}
+
+test "CoreBluetooth UUIDs are selector data only, public research contains a fixed model hint" {
+    let address = "ble:11111111-2222-3333-4444-555555555555"
+    let peer = advertised_device(BlePeer {name:"Mentra_Live_PRIVATE",address:address.clone()})
+    assert peer.source == "corebluetooth" && peer.model_id == "mentra-live"
+    let query = public_research(peer).query
+    assert !query.contains("PRIVATE") && !query.contains(address)
+}
+
+test "a foreign Bluetooth selector returns an actionable failure before scanning or preparing a draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
+        let other = if std.os.target() is .MacOs { "AA:BB:CC:DD:EE:FF" } else { "ble:11111111-2222-3333-4444-555555555555" }
+        let report = discovery_report(other)?
+        assert report.devices.is_empty() && report.bluetooth_error.starts_with("Error:")
+        assert std.json.encode(report).contains("\"bluetooth_error\"")
+        assert discover(other)? == report.bluetooth_error
+        assert onboard(other,"probe")? == report.bluetooth_error
+        assert !std.sys.Fs.exists(".local")?
+        assert !discover("tcp:192.0.2.2:8020")?.contains("bluetooth_error")
+    }
+}

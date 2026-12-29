@@ -1,0 +1,127 @@
+namespace bloodlink
+
+test "owner selects independent connections and pins the approved adapter" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = fixture_manifest().replace("virtual","network").replace("text.prefix","line.request").replace("mV ","READ?")
+        let _ = install_definition(data,"")?
+        let args: Vec<str> = ["connect","room","meter","tcp:127.0.0.1:9000"]
+        assert connect_device(args)?.contains("@room")
+        assert connect_device(args)?.starts_with("Error:")
+        assert connect_device(["connect","bench","meter","tcp:127.0.0.1:9001"])?.contains("@bench")
+        assert connections()?.contains("@room") && connections()?.contains("@bench")
+        assert !connections()?.contains("127.0.0.1")
+        assert revoke_connection("@room")?.contains("@room")
+        assert resolve_connection("@room")?.is_none() && resolve_connection("@bench")?.is_some()
+        let changed = data.replace("READ?","WRITE")
+        std.sys.write_text(".local/registry/meter.json",changed)?
+        std.sys.write_text(".local/registry/meter.sha256",registry_digest(changed))?
+        assert connections()? == "[]"
+        assert resolve_connection("@bench")?.is_none()
+        std.sys.write_text(".local/registry/meter.json",data)?
+        std.sys.write_text(".local/registry/meter.sha256",registry_digest(data))?
+        let path = ".local/connections/@bench.json"
+        std.sys.write_text(path,std.sys.Fs.read_text(path)?.replace("3600","0"))?
+        assert resolve_connection("@bench")?.is_none()
+    }
+}
+
+test "invalid endpoints, synthetic adapters and command injection fail before opening a connection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = install_definition(fixture_manifest(),"")?
+        assert connect_device(["connect","lab","meter","tcp:127.0.0.1:80"])?.starts_with("Error:")
+        assert connect_device(["connect","../lab","meter","tcp:127.0.0.1:80"])?.starts_with("Error:")
+        assert revoke_connection("@../outside")?.starts_with("Error:")
+        for bad in ["host:80","tcp:example.com:80","tcp:127.0.0.1:0","tcp:127.0.0.1:99999","tcp:127.0.0.1:80/path"] {
+            assert tcp_address(bad).is_none()
+        }
+        assert tcp_address("tcp:[::1]:9000").is_some()
+        assert serial_name("cu.usbmodem01") && serial_name("ttyACM0")
+        for bad in ["","/dev/ttyUSB0","ttyUSB0/../tty","cu...","tty","null","ttys001"] {
+            assert !serial_name(bad)
+        }
+        let op = Operation {id:"sample.read",op:"line.request",value:"READ?"}
+        assert request_frame(op,"unexpected").is_none()
+        assert (request_frame(op,"") ?? "") == "READ?\n"
+        let bridge = Operation {id:"sample.read",op:"bridge.call",value:""}
+        let frame = request_frame(bridge,"x\ny") ?? ""
+        assert frame.lines().len() == 1 && frame.contains("x\\ny")
+    }
+}
+
+test "a named USB capability uses only its bound device and revocation also closes profile access" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle, SerialPort, std.os.Libc, std.sys.Net.Live } {
+        let dir = "/sys/bus/usb/devices/1-3"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/idVendor","1234")?
+        std.sys.write_text("$dir/idProduct","5678")?
+        std.sys.write_text("$dir/product","Desk Sensor")?
+        let data = fixture_manifest().replace("virtual","usb").replace("text.prefix","usb.field").replace("mV ","product")
+        let _ = install_definition(data,"")?
+        assert connect_device(["connect","lab","meter","usb:1234:5678:1-3"])?.contains("@lab")
+        let call = Request {action:"verify",target:"@lab",capability:"display",expected:"Desk Sensor"}
+        assert perform(call)?.contains("device_read")
+        let profile = Request {action:"profile",target:"@lab"}
+        assert perform(profile)?.contains("Desk Sensor")
+        assert perform(Request {action:"invoke",target:"@lab",capability:"display",input:"usb:1234:5678:1-4"})?.starts_with("Error:")
+        let _ = revoke_connection("@lab")?
+        assert perform(profile)?.starts_with("Error:") && perform(call)?.starts_with("Error:")
+    }
+}
+
+extern service TestPty {
+    fn pair(mut master: i32, mut slave: i32, name: u64, mode: u64, size: u64) -> i32 = "openpty"
+}
+
+test "serial exchange writes a fixed request, receives a real PTY reply and restores port settings" {
+    provide { TestPty, SerialPort, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live } {
+        let master = -1i32
+        let slave = -1i32
+        assert TestPty.pair(mut master,mut slave,0,0,0) == 0
+        defer std.os.close_quiet(move std.os.from_raw(master))
+        let port = std.os.from_raw(slave)
+        defer std.os.close_quiet(move port)
+        let initial = std.sys.TtyMode { words: [0u64;9] }
+        assert SerialPort.get(slave,mut initial) == 0
+        SerialPort.raw(mut initial)
+        assert SerialPort.set(slave,std.os.TCSANOW,initial) == 0
+        assert std.os.Libc.write(master,"42\r\n")? == 4
+        let op = Operation { id:"meter.read",op:"line.request",value:"READ?" }
+        let .Some(step) = prepare_step(op,"") else { assert false; return }
+        let steps = Vec.new<PreparedStep>()
+        steps.push(move step)
+        let plan = ProtocolPlan { target:"",key:"",adapter:"",steps:move steps }
+        assert protocol_serial(port,115200,plan) == "\"42\""
+        let after = std.sys.TtyMode { words: [0u64;9] }
+        assert SerialPort.get(slave,mut after) == 0
+        assert after.words[1] == initial.words[1] && after.words[2] == initial.words[2]
+        let buf = std.bytes.Bytes.new()
+        buf.resize(6,0)
+        let poll = std.os.poll_batch(master,std.os.POLLIN)
+        assert std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(1),1000)? == 1
+        assert std.os.Libc.read(master,mut buf.slice_mut(0,6))? == 6
+        assert buf.view_of().eq("READ?\n")
+    }
+}
+
+test "scoped MCP clients cannot enumerate other grants, scan hardware or use omitted operations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle, SerialPort, std.os.Libc, std.sys.Net.Live, http.Client.Stub(.empty()) } {
+        let data = r#"{"schema":2,"id":"custom","version":"1.0.0","name":"Owner adapter","transport":"network","actions":[{"id":"level.get","op":"bridge.call","value":""},{"id":"level.set","op":"bridge.call","value":""}]}"#
+        let _ = install_definition(data,"")?
+        for bad in ["","unknown","level.get,level.get"] {
+            assert connect_device(["connect","one","custom","tcp:127.0.0.1:9000","--only",bad.clone()])?.starts_with("Error:")
+        }
+        assert connect_device(["connect","one","custom","tcp:127.0.0.1:9000","--only","level.get"])?.contains("@one")
+        assert connect_device(["connect","two","custom","tcp:127.0.0.1:9001"])?.contains("@two")
+        let scope: Vec<str> = ["@one"]
+        let list = agent_call(Request {action:"connections"},scope)
+        assert list.contains("level.get") && !list.contains("level.set") && !list.contains("@two")
+        assert !agent_call(Request {action:"capabilities",target:"@one"},scope).contains("level.set")
+        assert agent_call(Request {action:"invoke",target:"@one",capability:"level.set"},scope).contains("not declared")
+        assert agent_call(Request {action:"capabilities",target:"@two"},scope).contains("outside")
+        for action in ["add","research","discover","onboard","draft","devices","registry","permissions","connect","revoke","approve","install"] {
+            assert agent_call(Request {action:action.clone(),target:"@one"},scope).contains("outside")
+        }
+        let _ = revoke_connection("@one")?
+        assert agent_call(Request {action:"connections"},scope) == "[]"
+    }
+}

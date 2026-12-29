@@ -1,22 +1,41 @@
 namespace bloodlink
 
-fn allowed(action:str)->bool {
-    for key in ["devices","registry","capabilities","invoke","verify","inspect","profile","permissions","workflow","loop","demo","mentra","status"] {
-        if key==action {return true}
+fn agent_actions(scoped: bool) -> Vec<str> {
+    let names: Vec<str> = ["connections","capabilities","invoke","verify","inspect","profile"]
+    if !scoped {
+        for key in ["add","research","discover","onboard","draft","devices","registry","permissions","workflow","loop","demo","mentra","status"] {
+            names.push(key.clone())
+        }
     }
-    false
+    names
 }
 
-fn execute(req:Request)->str needs {std.sys.Fs,BlueBus,std.sys.Clock} {
+fn allowed(action: str) -> bool { agent_actions(false).contains(action) }
+
+fn execute(req:Request)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Clock,http.Client} {
     if !allowed(req.action) {return "Error: unknown or local-only action"}
+    if req.action=="research" || req.action=="add" {
+        return chat_device(req) ?? "Error: discovery failed. Use research with the public model for online sources."
+    }
+    if req.action=="discover" { return discover(req.target) ?? "Error: discovery failed" }
+    if req.action=="onboard" { return onboard(req.target,req.capability) ?? "Error: could not prepare onboarding" }
+    if req.action=="draft" { return propose_draft(req.target,req.input,req.expected) }
     let reply: std.Option<str> = try perform(req)
     reply ?? "Error: check device access, profile and local catalog files"
 }
 
-fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
         return r#"BloodLink 0.4 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
+  add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
+  research "PUBLIC MODEL"                  Search GitHub without discovery
+  discover [SELECTOR]                      List local endpoints and candidate adapters
+  onboard SELECTOR [ID]                    Review candidates or prepare a draft
+  draft ID MANIFEST_JSON FIXTURES_JSON     Test and save an offline draft
+  connections                               List approved @targets and capabilities
+  connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]  Grant access for one hour
+  revoke [@NAME]                            End one connection or all grants
   demo                                      Run a virtual sensor check
   devices | registry                        Discover hardware or list adapters
   capabilities TARGET                       Read the capability contract
@@ -25,30 +44,60 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   loop TARGET [CAPABILITY INPUT EXPECTED]   Observe and plan development
   inspect TARGET | profile TARGET           Read metadata or last observation
   workflow TARGET                           Plan an offline adapter task
-  approve SELECTOR | permissions | revoke   Local one-hour hardware grant
+  approve SELECTOR | permissions            Legacy USB or Mentra grant
   sdk --help | registry --help              Develop or distribute adapters
   search [TERM] | install ID_OR_FILE [SHA256]
   update | publish FILE [--submit]          Sync or contribute via GitHub
-  doctor | --version | mcp
-Example: bloodlink verify demo-sensor temperature.read 235 23.5"#
+  doctor | --version | mcp [@NAME ...]
+Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
     if cmd=="--version" {return "BloodLink 0.4.0"}
-    if cmd=="doctor" {return "{\"version\":\"0.4.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?}}"}
+    if cmd=="doctor" {
+        let drivers: Vec<str> = ["serial","tcp","bridge"]
+        if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
+        if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live") }
+        return "{\"version\":\"0.4.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+    }
+    if cmd=="connect" && args.len()==2 && args[1]=="--help" {
+        return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
+Review the installed ADAPTER with bloodlink capabilities ADAPTER.
+Use a selector from discover for serial, USB or BLE. For TCP use tcp:IP:PORT.
+The local grant lasts one hour. Serial defaults to 9600 baud, 8N1.
+By default every action is allowed. Fixed requests and bridge calls can change hardware.
+
+Example for the simulated lamp, replacing PORT with the number printed by lamp-simulator
+  bloodlink install examples/bridge/manifest.json
+  bloodlink connect monitor lamp-bridge tcp:127.0.0.1:PORT --only brightness.read
+  bloodlink connections
+  bloodlink mcp @monitor
+  bloodlink revoke @monitor"#
+    }
+    if cmd=="connect" {return connect_device(args)?}
+    if cmd=="revoke" && args.len()==2 {return revoke_connection(args[1])?}
     if cmd=="approve" && args.len()==2 {return permission(args[1])?}
-    if cmd=="revoke" && args.len()==1 {return permission("")?}
+    if cmd=="revoke" && args.len()==1 {
+        for target in connection_targets()? { let _=revoke_connection(target)? }
+        return permission("")?
+    }
     if cmd=="sdk" {return sdk(args.slice(1,args.len()).view_of())}
     if cmd=="registry" && args.len()>1 {return registry_command(args.slice(1,args.len()))?}
     if cmd=="search" || cmd=="install" {return registry_command(args)?}
     if cmd=="update" || cmd=="publish" {return distribution(args)?}
+    if cmd=="add" || cmd=="research" {
+        if args.len()!=2 && !(cmd=="add" && args.len()==3) { return "Error: add PUBLIC_MODEL [SELECTOR] or research PUBLIC_MODEL" }
+        return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args.get_cloned(2) ?? ""})
+    }
+    if cmd=="draft" && args.len()==4 { return propose_draft(args[1],args[2],args[3]) }
+    if cmd=="draft" { return "Error: draft ID MANIFEST_JSON FIXTURES_JSON" }
     if args.len()>5 {return "Error: too many arguments"}
     execute(Request{action:cmd.clone(),target:args.get_cloned(1) ?? "",capability:args.get_cloned(2) ?? "",input:args.get_cloned(3) ?? "",expected:args.get_cloned(4) ?? ""})
 }
 
 pub fn main()->u8 fails {std.sys.IoError} {
-    provide {std.sys.Host, BlueBus, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default())} {
+    provide {std.sys.Host, BlueBus, MacBle,SerialPort,std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default())} {
         let args=std.os.args()
-        if args.len()==1 && args[0]=="mcp" {return serve()}
+        if !args.is_empty() && args[0]=="mcp" {return serve(args.slice(1,args.len()))}
         let output:std.Option<str>=try cli(args)
         let text=output ?? "Error: could not read or write the requested resource"
         if text.starts_with("Error:") {std.sys.Stdio.eprintln(text); return 1}
@@ -59,5 +108,5 @@ pub fn main()->u8 fails {std.sys.IoError} {
 }
 
 test "only the local CLI can change permissions and install adapters" {
-    for s in ["approve","revoke","publish","install","update","sdk","shell"] {assert !allowed(s)}
+    for s in ["connect","approve","revoke","publish","install","update","sdk","shell"] {assert !allowed(s)}
 }

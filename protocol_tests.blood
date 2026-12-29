@@ -1,0 +1,71 @@
+namespace bloodlink
+
+priv fn protocol_manifest() -> str {
+    r#"{"schema":2,"id":"test-probe","version":"1.0.0","name":"Probe","transport":"serial","actions":[{"id":"probe.start","op":"binary.request","value":"a500ff:4"},{"id":"sample.stream","op":"line.stream","value":"3"},{"id":"counter.read","op":"binary.read","value":"2"},{"id":"probe.stop","op":"line.request","value":"STOP"}]}"#
+}
+
+test "session preflight validates every step against the restricted grant" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = install_definition(protocol_manifest().replace("serial","network"),"")?
+        let _ = connect_device(["connect","lab","test-probe","tcp:127.0.0.1:9000","--only","counter.read,probe.start"])?
+        let .Some(route) = resolve_connection("@lab")? else { assert false; return }
+        let read = r#"{"capability":"counter.read"}"#
+        assert prepare_protocol("@lab",route,"[$read]").is_some()
+        assert prepare_protocol("@lab",route,"[]").is_none()
+        for bad in [r#"{"capability":"probe.stop"}"#,r#"{"capability":"probe.start","input":"aa"}"#,
+                    r#"{"capability":"counter.read","target":"@other"}"#,r#"{"input":"data"}"#] {
+            assert prepare_protocol("@lab",route,"[$read,$bad]").is_none()
+        }
+        let calls = Vec.new<str>()
+        for _ in 0..16 { calls.push(read.clone()) }
+        assert prepare_protocol("@lab",route,"[${std.text.join(calls,",")}]").is_some()
+        calls.push(read.clone())
+        assert prepare_protocol("@lab",route,"[${std.text.join(calls,",")}]").is_none()
+    }
+}
+
+test "one PTY session preserves buffered bytes across line and binary boundaries and stops on revocation" {
+    provide { TestPty, SerialPort, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.sys.Net.Live } {
+        std.sys.Fs.make_dir_all("/dev")?
+        std.sys.write_text("/dev/ttyACM0","")?
+        let _ = install_definition(protocol_manifest(),"")?
+        let _ = connect_device(["connect","lab","test-probe","serial:ttyACM0","115200"])?
+        let .Some(route) = resolve_connection("@lab")? else { assert false; return }
+        let calls = r#"[{"capability":"probe.start"},{"capability":"sample.stream"},{"capability":"counter.read"},{"capability":"probe.stop"}]"#
+        let .Some(plan) = prepare_protocol("@lab",route,calls) else { assert false; return }
+        let master = -1i32
+        let slave = -1i32
+        assert TestPty.pair(mut master,mut slave,0,0,0) == 0
+        defer std.os.close_quiet(move std.os.from_raw(master))
+        let port = std.os.from_raw(slave)
+        defer std.os.close_quiet(move port)
+        let initial = std.sys.TtyMode { words: [0u64;9] }
+        assert SerialPort.get(slave,mut initial) == 0
+        SerialPort.raw(mut initial)
+        assert SerialPort.set(slave,std.os.TCSANOW,initial) == 0
+        let wire = std.bytes.Bytes.new()
+        let _ = wire.push_hex_decoded("ff000a80")?
+        wire.push_str("1\n2\r\n3\n\0\x03OK\r\n")
+        assert std.os.Libc.write(master,wire.view_of())? == wire.len().to_i64()
+        let reply = protocol_serial(port,route.baud,plan)
+        let steps = std.json.Cursor.new(reply).field("steps")?
+        assert steps.index(0)?.field("value")?.as_str()? == "ff000a80"
+        assert steps.index(1)?.field("value")?.index(1)?.as_str()? == "2"
+        assert steps.index(2)?.field("value")?.as_str()? == "0003"
+        assert steps.index(3)?.field("value")?.as_str()? == "OK"
+        let buf = std.bytes.Bytes.new()
+        buf.resize(8,0)
+        let received = 0u64
+        let poll = std.os.poll_batch(master,std.os.POLLIN)
+        while received < 8 {
+            assert std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(1),1000)? == 1
+            let n = std.os.Libc.read(master,mut buf.slice_mut(received,8))?
+            assert n > 0
+            received += n.to_u64()
+        }
+        assert std.enc.hex_str(buf.view_of()) == "a500ff53544f500a"
+        let _ = revoke_connection("@lab")?
+        assert protocol_serial(port,route.baud,plan).contains("revoked before step 1")
+        assert std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(1),20)? == 0
+    }
+}

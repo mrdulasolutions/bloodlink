@@ -1,0 +1,148 @@
+namespace bloodlink
+
+// POSIX termios on the two supported hosts. Blood's TtyMode holds a complete
+// native struct termios. speed_t is unsigned long on Darwin, unsigned int on Linux.
+extern service SerialPort {
+    fn get(fd: i32, mut mode: std.sys.TtyMode) -> i32 = "tcgetattr"
+    fn set(fd: i32, when: i32, mode: std.sys.TtyMode) -> i32 = "tcsetattr"
+    fn raw(mut mode: std.sys.TtyMode) = "cfmakeraw"
+    @target(os: "macos") fn mac_speed(mut mode: std.sys.TtyMode, rate: u64) -> i32 = "cfsetspeed"
+    @target(os: "linux") fn linux_speed(mut mode: std.sys.TtyMode, rate: u32) -> i32 = "cfsetspeed"
+}
+
+fn serial_name(name: str) -> bool {
+    if name.len() > 128 || name.contains("..") { return false }
+    for c in name.chars() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+           c == 45 || c == 95 || c == 46 { continue }
+        return false
+    }
+    for prefix in ["ttyUSB","ttyACM","ttyS","ttyAMA","ttyTHS","rfcomm","cu."] {
+        if name.starts_with(prefix) && name.len() > prefix.len() { return true }
+    }
+    false
+}
+
+fn serial_list() -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let .Ok(entries) = try std.sys.Fs.list("/dev") else { return found }
+    for entry in entries {
+        if serial_name(entry.name) { found.push("serial:${entry.name}") }
+    }
+    found.sort()
+    found
+}
+
+fn serial_speed(baud: u64) -> u32 {
+    // Linux termios speed constants. Darwin uses the actual rate.
+    match baud {
+        1200 => 9, 2400 => 11, 4800 => 12, 9600 => 13, 19200 => 14, 38400 => 15,
+        57600 => 4097, 115200 => 4098, 230400 => 4099, _ => 0
+    }
+}
+
+fn tcp_address(endpoint: str) -> Option<std.sys.SocketAddr> {
+    if !endpoint.starts_with("tcp:") || endpoint.len() > 80 { return .None }
+    let .Ok(addr) = try std.sys.SocketAddr.parse(endpoint[4..endpoint.len()]) else { return .None }
+    if addr.port() == 0 { return .None }
+    .Some(addr)
+}
+
+priv fn stream_ready(fd: i32, event: i16, until: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { return false }
+    let poll = std.os.poll_batch(fd, event)
+    let ms = ((until - now + 999999) / 1000000).to_i32()
+    let ready = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), ms) ?? -1
+    ready > 0 && (poll.items[0].revents & event) != 0
+}
+
+// A descriptor can produce several frames in a single read or split a frame
+// across many reads. Carry excess bytes to the next authorized step.
+struct FrameReader {
+    bytes: std.bytes.Bytes
+    pos: u64
+    end: u64
+}
+
+fn frame_reader() -> FrameReader {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(4096,0)
+    FrameReader { bytes: move bytes, pos: 0, end: 0 }
+}
+
+fn read_reply(fd: i32, mut reader: FrameReader, op: Operation, until: u64) -> str
+    needs { std.os.Libc, std.sys.Clock } {
+    let binary = op.op == "binary.read" || op.op == "binary.request"
+    let size = if binary { binary_reply_size(op.op,op.value) } else { 0u64 }
+    let lines = if op.op == "line.stream" { stream_count(op.value,16) } else { 1u64 }
+    if (binary && size == 0) || lines == 0 { return "Error: invalid framing" }
+    let reply = std.bytes.Bytes.new()
+    let received = 0u64
+    while reply.len() < 4096 {
+        if reader.pos == reader.end {
+            if !stream_ready(fd,std.os.POLLIN,until) { return "Error: no complete reply before timeout or disconnect" }
+            let n = std.os.Libc.read(fd,mut reader.bytes.slice_mut(0,4096)) ?? -1
+            if n <= 0 { return "Error: connection closed before a complete reply" }
+            reader.pos = 0
+            reader.end = n.to_u64()
+        }
+        let byte = reader.bytes.byte(reader.pos)
+        reader.pos += 1
+        reply.push_byte(byte)
+        if binary {
+            if reply.len() == size { return std.json.encode(std.enc.hex_str(reply.view_of())) }
+        } else if byte == 10 {
+            received += 1
+            if received == lines {
+                let .Ok(frame) = try reply.to_str() else { return "Error: invalid UTF-8 reply" }
+                if op.op == "line.stream" { return decode_stream(op.value,frame) }
+                let value = decode_line(op.op,frame)
+                if value.starts_with("Error:") { return "Error: invalid device reply" }
+                return std.json.encode(value)
+            }
+        }
+    }
+    "Error: reply exceeds 4096 bytes"
+}
+
+fn write_tcp(socket: std.os.Fd, data: std.bytes.Bytes, until: u64) -> bool
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let fd = socket.borrow().raw_fd()
+    let pos = 0u64
+    while pos < data.len() {
+        if !stream_ready(fd,std.os.POLLOUT,until) { return false }
+        let n = std.sys.Net.send_from(socket,data,pos) ?? 0
+        if n == 0 { return false }
+        pos += n
+    }
+    true
+}
+
+fn write_serial(fd: i32, data: [u8], until: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let pos = 0u64
+    while pos < data.len() {
+        if !stream_ready(fd,std.os.POLLOUT,until) { return false }
+        let n = std.os.Libc.write(fd,data[pos..data.len()]) ?? -1
+        if n <= 0 { return false }
+        pos += n.to_u64()
+    }
+    true
+}
+
+fn configure_serial(fd: i32, baud: u64) -> Option<std.sys.TtyMode> needs { SerialPort } {
+    let saved = std.sys.TtyMode { words: [0u64; 9] }
+    if serial_speed(baud) == 0 || SerialPort.get(fd, mut saved) != 0 { return .None }
+    let mode = saved
+    SerialPort.raw(mut mode)
+    // c_cflag = CLOCAL | CREAD | CS8. Disable parity, second stop bit and flow control.
+    if std.os.target() is .MacOs {
+        mode.words[2] = 0x8b00
+        if SerialPort.mac_speed(mut mode, baud) != 0 { return .None }
+    } else if std.os.target() is .Linux {
+        mode.words[1] = (mode.words[1] & 0xffffffff00000000u64) | 0x8b0
+        if SerialPort.linux_speed(mut mode, serial_speed(baud)) != 0 { return .None }
+    }
+    if SerialPort.set(fd, std.os.TCSANOW, mode) != 0 { return .None }
+    .Some(saved)
+}

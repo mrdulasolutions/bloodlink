@@ -10,8 +10,12 @@ Package {
             "sd_bus_message_skip", "sd_bus_message_read_basic",
             "sd_bus_message_open_container", "sd_bus_message_close_container",
             "sd_bus_message_append_basic", "sd_bus_message_append_array",
-            "poll", "read", "strncpy"
+            "poll", "read", "strncpy", "tcgetattr", "tcsetattr", "cfmakeraw", "cfsetspeed", "openpty",
+            "objc_getClass", "objc_allocateClassPair", "objc_registerClassPair", "objc_disposeClassPair",
+            "objc_getAssociatedObject", "objc_setAssociatedObject", "sel_registerName", "class_addMethod",
+            "objc_msgSend", "bl_cb_*"
         ]
+        macos: Link { frameworks: ["Foundation","CoreBluetooth"] }
         linux: Link { libs: ["systemd"] }
     }
     grants: [

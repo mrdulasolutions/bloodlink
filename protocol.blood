@@ -1,0 +1,117 @@
+namespace bloodlink
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProtocolStep {
+    capability: str
+    input: str = ""
+}
+
+struct PreparedStep {
+    action: Operation
+    bytes: std.bytes.Bytes
+}
+
+struct ProtocolPlan {
+    target: str
+    key: str
+    adapter: str
+    steps: Vec<PreparedStep>
+}
+
+fn prepare_step(op: Operation, input: str) -> Option<PreparedStep> {
+    let .Some(frame) = protocol_frame(op,input) else { return .None }
+    .Some(PreparedStep { action: Operation { id: op.id.clone(), op: op.op.clone(), value: op.value.clone() }, bytes: move frame })
+}
+
+fn prepare_protocol(target: str, route: Route, raw: str) -> Option<ProtocolPlan> {
+    if raw.len() > 16384 || !connection_name(target) { return .None }
+    let .Ok(calls) = try std.json.decode<Vec<ProtocolStep>>(raw) else { return .None }
+    if calls.is_empty() || calls.len() > 16 { return .None }
+    let steps = Vec.new<PreparedStep>()
+    // Validate every capability and prepare every byte before opening a port.
+    for call in calls {
+        let i = sdk_find(route.adapter,call.capability)
+        if i == route.adapter.actions.len() { return .None }
+        let .Some(step) = prepare_step(route.adapter.actions[i],call.input) else { return .None }
+        steps.push(move step)
+    }
+    .Some(ProtocolPlan { target: target.clone(), key: route.profile_key.clone(), adapter: route.adapter.id.clone(), steps: move steps })
+}
+
+fn protocol_session(target: str, steps: str) -> str
+    needs { std.sys.Fs, SerialPort, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let .Some(route) = resolve_connection(target) ?? .None else { return "Error: missing, expired or changed connection" }
+    let .Some(plan) = prepare_protocol(target,route,steps) else {
+        return "Error: expected 1 to 16 authorized serial or TCP capability calls with valid input"
+    }
+    protocol_exchange(route.endpoint,route.baud,plan)
+}
+
+fn stream_call(endpoint: str, baud: u64, op: Operation, input: str) -> str
+    needs { std.sys.Fs, SerialPort, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let .Some(step) = prepare_step(op,input) else { return "Error: unexpected input or oversized request" }
+    let steps = Vec.new<PreparedStep>()
+    steps.push(move step)
+    protocol_exchange(endpoint,baud,ProtocolPlan { target: "", key: "", adapter: "", steps: move steps })
+}
+
+priv fn protocol_exchange(endpoint: str, baud: u64, plan: ProtocolPlan) -> str
+    needs { std.sys.Fs, SerialPort, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if tcp_address(endpoint) is .Some(addr) {
+        let timeout = std.os.Timespec { sec: 3, nsec: 0 }
+        let .Ok(socket) = try std.sys.Net.connect(addr, .Some(timeout)) else { return "Error: TCP connection failed" }
+        defer std.sys.Net.close_quiet(move socket)
+        if (try std.sys.Net.set_nonblocking(socket,true)).is_err() { return "Error: cannot set nonblocking mode" }
+        return protocol_run(socket,true,plan)
+    }
+    if !endpoint.starts_with("serial:") || serial_speed(baud) == 0 { return "Error: invalid endpoint or baud rate" }
+    let name = endpoint[7..endpoint.len()]
+    if !serial_name(name) { return "Error: invalid serial port" }
+    let noctty = if std.os.target() is .MacOs { 0x20000i32 } else { 0x100i32 }
+    let flags = std.os.O_RDWR | std.os.O_NONBLOCK | std.os.o_nofollow() | noctty
+    let .Ok(port) = try std.os.open("/dev/$name", flags, 0) else { return "Error: cannot open serial port" }
+    defer std.os.close_quiet(move port)
+    protocol_serial(port,baud,plan)
+}
+
+fn protocol_serial(port: std.os.Fd, baud: u64, plan: ProtocolPlan) -> str
+    needs { std.sys.Fs, SerialPort, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let fd = port.borrow().raw_fd()
+    let .Some(saved) = configure_serial(fd,baud) else { return "Error: cannot configure serial port" }
+    defer { let _ = SerialPort.set(fd, std.os.TCSANOW, saved) }
+    protocol_run(port,false,plan)
+}
+
+priv fn protocol_authorized(plan: ProtocolPlan) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if plan.target.is_empty() { return true } // single invoke, checked by bound_call
+    let .Some(route) = resolve_connection(plan.target) ?? .None else { return false }
+    route.profile_key == plan.key
+}
+
+// The connection is owned by protocol_exchange for the whole plan. Never retry
+// or reconnect mid-session, since an earlier write may have changed hardware.
+fn protocol_run(port: std.os.Fd, tcp: bool, plan: ProtocolPlan) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let fd = port.borrow().raw_fd()
+    let reader = frame_reader()
+    let deadline = std.sys.Clock.now() + 9000000000
+    let results = Vec.new<str>()
+    for step in plan.steps {
+        let index = results.len() + 1
+        if !protocol_authorized(plan) { return "Error: connection changed or revoked before step $index" }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return "Error: session deadline reached before step $index" }
+        let until = if deadline-now > 3000000000 { now+3000000000 } else { deadline }
+        let sent = if tcp { write_tcp(port,step.bytes,until) } else { write_serial(fd,step.bytes.view_of(),until) }
+        if !sent { return "Error: request failed at step $index. Device state may have changed." }
+        let value = read_reply(fd,mut reader,step.action,until)
+        if value.starts_with("Error:") { return "Error: step $index failed. Device state may have changed. $value" }
+        if plan.target.is_empty() { return move value }
+        if !protocol_authorized(plan) { return "Error: connection changed or revoked during step $index" }
+        let evidence = if step.action.op == "bridge.call" { "bridge_reply" } else { "transport_reply" }
+        results.push("{\"capability\":\"${step.action.id}\",\"op\":\"${step.action.op}\",\"evidence\":\"$evidence\",\"value\":$value}")
+    }
+    let transport = if tcp { "network" } else { "serial" }
+    "{\"target\":\"${plan.target}\",\"adapter\":\"${plan.adapter}\",\"transport\":\"$transport\",\"mode\":\"session\",\"steps\":[${std.text.join(results,",")}],\"observed_at\":${epoch()}}"
+}

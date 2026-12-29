@@ -1,12 +1,14 @@
 # Mentra Live reference adapter
 
-The [manifest](../catalog/mentra-live.json) maps three public capabilities to read-only Linux BLE operations implemented in [Blood](../ble.blood). The driver calls BlueZ over D-Bus through [libsystemd bindings](../ble_bus.blood). The direct connection requires no mobile bridge, vendor cloud account or Python environment.
+This example illustrates [the same research workflow](onboarding.md) used for other products. The [manifest](../catalog/mentra-live.json) maps three operations to a Blood driver using [Linux BlueZ](../ble_bus.blood) or [experimental macOS CoreBluetooth](../mac_ble.blood). A local grant and passing offline checks do not establish live compatibility.
+
+Run `./bloodlink research "Mentra Live"` for public sources without scanning nearby devices. Compare [Mentra's supported SDK paths](https://mentrahelp.zendesk.com/hc/en-us/articles/47582365021588-Can-I-access-the-SDK-for-development-or-integration), the [Bluetooth SDK repository](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit) and the [LIVE01 manual](https://fccid.io/2BT6G-LIVE01/User-Manual/User-Manual-8978324). The [wire protocol notes](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/mentra-live-ble-wire-protocol.md) describe firmware-dependent K900 length encoding. Check the actual firmware before drawing conclusions about a desktop driver.
 
 ## Run against one device
 
 Use a computer with Bluetooth enabled. Check for a powered controller, switch on the glasses, and disconnect other applications using them. In the [runtime](../README.md) checkout, run `./bloodlink devices` and select your own glasses from the BLE list. A scan can include cached BlueZ entries. Only a successful live request establishes that a peer is reachable.
 
-Replace the sample selector with the address from your scan. The grant is local, lasts one hour and covers all listed hardware reads on that target.
+Replace the sample selector with the address from your Linux scan or the full `ble:UUID` from macOS discovery. The grant is local, lasts one hour and covers all listed hardware reads on that target.
 
 ```sh
 target=AA:BB:CC:DD:EE:FF

@@ -1,0 +1,258 @@
+namespace bloodlink
+
+// CoreBluetooth delivers events on the main queue. Each call owns a central,
+// a delegate and its retained objects. No cross-device or process-global state.
+// Each objc_msgSend binding uses the concrete Darwin ABI of the selector.
+extern service MacBle {
+    fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn alloc_class(base: u64, name: std.ffi.CStr, tail: u64) -> u64 = "objc_allocateClassPair"
+    fn register(cls: u64) = "objc_registerClassPair"
+    fn dispose(cls: u64) = "objc_disposeClassPair"
+    fn add(cls: u64, sel: u64, imp: u64, sig: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn get(obj: u64, key: u64) -> u64 = "objc_getAssociatedObject"
+    fn put(obj: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn msg(obj: u64, sel: u64) -> u64 = "objc_msgSend"
+    fn one(obj: u64, sel: u64, value: u64) -> u64 = "objc_msgSend"
+    fn two(obj: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
+    fn three(obj: u64, sel: u64, a: u64, b: u64, c: u64) = "objc_msgSend"
+    fn date(cls: u64, sel: u64, seconds: f64) -> u64 = "objc_msgSend"
+    fn string(cls: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
+    fn data(cls: u64, sel: u64, bytes: [u8]) -> u64 = "objc_msgSend"
+    fn bytes(obj: u64, sel: u64, mut data: [u8]) = "objc_msgSend"
+    @c_symbol("bl_cb_state") fn on_state() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
+    @c_symbol("bl_cb_found") fn on_found() -> std.ffi.CFn<fn(u64,u64,u64,u64,u64,u64) -> ()>
+    @c_symbol("bl_cb_services") fn on_services() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>
+    @c_symbol("bl_cb_event") fn on_event() -> std.ffi.CFn<fn(u64,u64,u64,u64,u64) -> ()>
+}
+
+fn mac_selector(id: str) -> bool {
+    if !id.starts_with("ble:") || id.len() != 40 { return false }
+    let suffix = id[4..40].clone()
+    let fields = suffix.split("-")
+    fields.len() == 5 && usb_hex(fields[0],8) && usb_hex(fields[1],4) &&
+        usb_hex(fields[2],4) && usb_hex(fields[3],4) && usb_hex(fields[4],12)
+}
+
+priv fn mac_get(obj: u64, name: std.ffi.CStr) -> u64 needs { MacBle } {
+    MacBle.msg(obj, MacBle.sel(name))
+}
+
+priv fn mac_text(obj: u64) -> str needs { MacBle } {
+    if obj == 0 { return "" }
+    let bytes = MacBle.one(obj,MacBle.sel(c"dataUsingEncoding:"),4)
+    let n = mac_get(bytes,c"length")
+    if n == 0 || n > 512 { return "" }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(n,0)
+    MacBle.bytes(bytes,MacBle.sel(c"getBytes:length:"),mut buf.slice_mut(0,n))
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+priv fn mac_tick() needs { MacBle } {
+    let run = mac_get(MacBle.cls(c"NSRunLoop"),c"currentRunLoop")
+    let until = MacBle.date(MacBle.cls(c"NSDate"),MacBle.sel(c"dateWithTimeIntervalSinceNow:"),0.04)
+    let _ = MacBle.one(run,MacBle.sel(c"runUntilDate:"),until)
+}
+
+@c_fn("bl_cb_state")
+pub fn cb_state(obj: u64, cmd: u64, manager: u64) {
+    if std.os.target() is .MacOs {
+        provide { MacBle } { MacBle.put(obj,cmd,manager,1) }
+    }
+}
+
+@c_fn("bl_cb_found")
+pub fn cb_found(obj: u64, cmd: u64, manager: u64, peer: u64, ad: u64, rssi: u64) {
+    if std.os.target() is .MacOs {
+        provide { MacBle } {
+            let peers = MacBle.get(obj,MacBle.sel(c"blPeers"))
+            if mac_get(peers,c"count") >= 256 { return }
+            let key = MacBle.string(MacBle.cls(c"NSString"),MacBle.sel(c"stringWithUTF8String:"),c"kCBAdvDataLocalName")
+            let advertised = MacBle.one(ad,MacBle.sel(c"objectForKey:"),key)
+            if advertised != 0 { MacBle.put(peer,MacBle.sel(c"blName"),advertised,1) }
+            let _ = MacBle.one(peers,MacBle.sel(c"addObject:"),peer)
+        }
+    }
+}
+
+@c_fn("bl_cb_services")
+pub fn cb_services(obj: u64, cmd: u64, peer: u64, error: u64) {
+    if std.os.target() is .MacOs {
+        provide { MacBle } {
+            if error == 0 { MacBle.put(obj,cmd,peer,1) }
+            else { MacBle.put(obj,MacBle.sel(c"blError"),error,1) }
+        }
+    }
+}
+
+@c_fn("bl_cb_event")
+pub fn cb_event(obj: u64, cmd: u64, peer: u64, item: u64, error: u64) {
+    if std.os.target() is .MacOs {
+        provide { MacBle } {
+            if error != 0 { MacBle.put(obj,MacBle.sel(c"blError"),error,1); return }
+            if cmd == MacBle.sel(c"peripheral:didUpdateValueForCharacteristic:error:") {
+                if item != MacBle.get(obj,MacBle.sel(c"blRX")) { return }
+                let buf = MacBle.get(obj,MacBle.sel(c"blData"))
+                let data = mac_get(item,c"value")
+                if data != 0 && mac_get(buf,c"length") + mac_get(data,c"length") <= 65536 {
+                    let _ = MacBle.one(buf,MacBle.sel(c"appendData:"),data)
+                }
+            } else { MacBle.put(obj,cmd,item,1) }
+        }
+    }
+}
+
+priv fn mac_delegate() -> u64 needs { MacBle } {
+    let name = c"BloodLinkCentralDelegate"
+    let existing = MacBle.cls(name)
+    if existing != 0 { return mac_get(existing,c"new") }
+    let cls = MacBle.alloc_class(MacBle.cls(c"NSObject"),name,0)
+    if cls == 0 { return 0 }
+    if MacBle.add(cls,MacBle.sel(c"centralManagerDidUpdateState:"),MacBle.on_state().raw(),c"v@:@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"centralManager:didDiscoverPeripheral:advertisementData:RSSI:"),MacBle.on_found().raw(),c"v@:@@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didDiscoverServices:"),MacBle.on_services().raw(),c"v@:@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didDiscoverCharacteristicsForService:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didUpdateNotificationStateForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didUpdateValueForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didWriteValueForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 {
+        MacBle.dispose(cls)
+        return 0
+    }
+    MacBle.register(cls)
+    mac_get(cls,c"new")
+}
+
+priv fn mac_ready(obj: u64, key: std.ffi.CStr, expected: u64, seconds: u64) -> bool needs { MacBle, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + seconds * 1000000000
+    while std.sys.Clock.now() < deadline {
+        if MacBle.get(obj,MacBle.sel(c"blError")) != 0 { return false }
+        if MacBle.get(obj,MacBle.sel(key)) == expected { return true }
+        mac_tick()
+    }
+    false
+}
+
+fn mac_peers(supported_only: bool) -> Vec<BlePeer> needs { MacBle, std.sys.Clock } {
+    let peers = Vec.new<BlePeer>()
+    let _ = mac_search(mut peers,supported_only,"","")
+    peers
+}
+
+// Only the named telemetry adapter may be contacted. Discovery never connects.
+fn mac_search(mut peers: Vec<BlePeer>, supported_only: bool, address: str, action: str) -> str
+    needs { MacBle, std.sys.Clock } {
+    if !(std.os.target() is .MacOs) { return "Error: CoreBluetooth requires macOS" }
+    let pool = mac_get(MacBle.cls(c"NSAutoreleasePool"),c"new")
+    defer { let _ = mac_get(pool,c"drain") }
+    let obj = mac_delegate()
+    if obj == 0 { return "Error: Bluetooth delegate unavailable" }
+    defer { let _ = mac_get(obj,c"release") }
+    let found = mac_get(MacBle.cls(c"NSMutableOrderedSet"),c"orderedSet")
+    MacBle.put(obj,MacBle.sel(c"blPeers"),found,1)
+    let alloc = mac_get(MacBle.cls(c"CBCentralManager"),c"alloc")
+    let manager = MacBle.two(alloc,MacBle.sel(c"initWithDelegate:queue:"),obj,0)
+    if manager == 0 { return "Error: CoreBluetooth unavailable" }
+    defer {
+        let _ = MacBle.one(manager,MacBle.sel(c"setDelegate:"),0)
+        let _ = mac_get(manager,c"release")
+    }
+    if !mac_ready(obj,c"centralManagerDidUpdateState:",manager,10) { return "Error: Bluetooth controller did not respond" }
+    let state = mac_get(manager,c"state")
+    if state == 3 { return "Error: allow Bluetooth access in System Settings > Privacy & Security > Bluetooth" }
+    if state == 4 { return "Error: Bluetooth is off" }
+    if state != 5 { return "Error: Bluetooth controller unavailable" }
+    let _ = MacBle.two(manager,MacBle.sel(c"scanForPeripheralsWithServices:options:"),0,0)
+    let end = std.sys.Clock.now() + 6500000000
+    while std.sys.Clock.now() < end { mac_tick() }
+    let _ = mac_get(manager,c"stopScan")
+    for i in 0..mac_get(found,c"count") {
+        let peer = MacBle.one(found,MacBle.sel(c"objectAtIndex:"),i)
+        let id = mac_text(mac_get(mac_get(peer,c"identifier"),c"UUIDString"))
+        let selector = "ble:$id"
+        if !mac_selector(selector) { continue }
+        let advertised = mac_text(MacBle.get(peer,MacBle.sel(c"blName")))
+        let name = if advertised.is_empty() { mac_text(mac_get(peer,c"name")) } else { advertised.clone() }
+        if supported_only && !ble_supported(name,selector) { continue }
+        if !address.is_empty() && std.text.ascii_upper_str(selector) == std.text.ascii_upper_str(address) && ble_supported(name,selector) {
+            return mac_connected(manager,obj,peer,action)
+        }
+        peers.push(BlePeer {name:move name,address:move selector})
+    }
+    if !address.is_empty() { return "Error: selected Mentra Live not advertising" }
+    std.json.encode(peers)
+}
+
+priv fn mac_connected(manager: u64, obj: u64, peer: u64, action: str) -> str needs { MacBle, std.sys.Clock } {
+    let owned = mac_get(peer,c"state") != 2
+    if owned { let _ = MacBle.two(manager,MacBle.sel(c"connectPeripheral:options:"),peer,0) }
+    defer {
+        let _ = MacBle.one(peer,MacBle.sel(c"setDelegate:"),0)
+        if owned { let _ = MacBle.one(manager,MacBle.sel(c"cancelPeripheralConnection:"),peer) }
+    }
+    let deadline = std.sys.Clock.now() + 12000000000
+    while std.sys.Clock.now() < deadline && mac_get(peer,c"state") != 2 { mac_tick() }
+    if mac_get(peer,c"state") != 2 { return "Error: CoreBluetooth connection timed out" }
+    let _ = MacBle.one(peer,MacBle.sel(c"setDelegate:"),obj)
+    let _ = MacBle.one(peer,MacBle.sel(c"discoverServices:"),0)
+    if !mac_ready(obj,c"peripheral:didDiscoverServices:",peer,6) { return "Error: service discovery failed" }
+    let services = mac_get(peer,c"services")
+    for i in 0..mac_get(services,c"count") {
+        let svc = MacBle.one(services,MacBle.sel(c"objectAtIndex:"),i)
+        if !mac_uuid(svc,"4860") { continue }
+        let _ = MacBle.two(peer,MacBle.sel(c"discoverCharacteristics:forService:"),0,svc)
+        if !mac_ready(obj,c"peripheral:didDiscoverCharacteristicsForService:error:",svc,6) { return "Error: characteristic discovery failed" }
+        let chars = mac_get(svc,c"characteristics")
+        let rx = 0u64
+        let tx = 0u64
+        for j in 0..mac_get(chars,c"count") {
+            let ch = MacBle.one(chars,MacBle.sel(c"objectAtIndex:"),j)
+            let flags = mac_get(ch,c"properties")
+            if mac_uuid(ch,"70ff") && (flags & 16) != 0 { rx = ch }
+            if mac_uuid(ch,"71ff") && (flags & 8) != 0 { tx = ch }
+        }
+        if rx == 0 || tx == 0 { continue }
+        if action == "inspect" {
+            return r#"{"model":"Mentra Live","transport":"ble","service":"4860","notify":"70ff","write":"71ff"}"#
+        }
+        if action != "battery.read" && action != "status.read" { return "Error: unsupported telemetry" }
+        return mac_telemetry(obj,peer,rx,tx,action=="status.read")
+    }
+    "Error: required Mentra service or characteristics absent"
+}
+
+priv fn mac_uuid(item: u64, short: str) -> bool needs { MacBle } {
+    let uuid = std.text.ascii_lower_str(mac_text(mac_get(mac_get(item,c"UUID"),c"UUIDString")))
+    uuid == short || uuid == "0000${short}-0000-1000-8000-00805f9b34fb"
+}
+
+priv fn mac_telemetry(obj: u64, peer: u64, rx: u64, tx: u64, status: bool) -> str needs { MacBle, std.sys.Clock } {
+    MacBle.put(obj,MacBle.sel(c"blRX"),rx,1)
+    let enable = MacBle.sel(c"setNotifyValue:forCharacteristic:")
+    let _ = MacBle.two(peer,enable,1,rx)
+    defer { let _ = MacBle.two(peer,enable,0,rx) }
+    if !mac_ready(obj,c"peripheral:didUpdateNotificationStateForCharacteristic:error:",rx,4) ||
+        mac_get(rx,c"isNotifying") == 0 { return "Error: cannot enable telemetry notifications" }
+    for little in [false,true] {
+        let query = ble_query(status,little)
+        let bytes = MacBle.data(MacBle.cls(c"NSData"),MacBle.sel(c"dataWithBytes:length:"),query.view_of())
+        let buf = mac_get(MacBle.cls(c"NSMutableData"),c"data")
+        MacBle.put(obj,MacBle.sel(c"blData"),buf,1)
+        MacBle.three(peer,MacBle.sel(c"writeValue:forCharacteristic:type:"),bytes,tx,0)
+        let until = std.sys.Clock.now() + 4000000000
+        let prior = 0u64
+        while std.sys.Clock.now() < until {
+            mac_tick()
+            if mac_get(peer,c"state") != 2 || MacBle.get(obj,MacBle.sel(c"blError")) != 0 { return "Error: Bluetooth telemetry failed" }
+            let n = mac_get(buf,c"length")
+            if n <= prior || n > 65536 { continue }
+            prior = n
+            let raw = std.bytes.Bytes.new()
+            raw.resize(n,0)
+            MacBle.bytes(buf,MacBle.sel(c"getBytes:length:"),mut raw.slice_mut(0,n))
+            let result = ble_frame(raw.view_of(),status)
+            if !result.is_empty() { return move result }
+        }
+    }
+    "Error: no matching telemetry response"
+}

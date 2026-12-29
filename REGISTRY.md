@@ -37,9 +37,14 @@ A manifest is a UTF-8 JSON object up to 16 KiB. Every listed field is required. 
 | `literal` | Text | Return a constant |
 | `text.prefix` | Prefix | Prepend text to caller input |
 | `number.scale` | Integer string from 1 to 1000000000 | Divide the caller's finite numeric input by this value |
+| `line.read` | Empty | Receive a single line from a locally selected serial port or TCP endpoint |
+| `line.request` | 1–128 printable ASCII bytes, at least one non-space | Send the fixed value with LF, then receive one line. The agent cannot supply bytes |
+| `bridge.call` | Empty | Send JSON with the declared capability ID and a string input. Decode one JSON string result from the `value` field |
 | `usb.field` | One of `vendor_id`, `product_id`, `product`, `interfaces` | Read a single descriptor from a locally approved selector. Requires transport `usb`. Arbitrary paths and serial numbers are rejected |
 | `usb.describe` | Empty | Reserved for `linux-usb` with transport `usb` |
 | `ble.inspect`, `ble.battery`, `ble.status` | Empty | Reserved for `mentra-live` with transport `ble` |
+
+The three stream operations require transport `serial` or `network`. The owner binds an endpoint, reviewed manifest and capabilities in a [local connection](https://github.com/mrdulasolutions/bloodlink/blob/main/docs/connections.md). Neither endpoints nor credentials belong in the manifest. Calls can change device state. Review the fixed line or the bridge's input validation before granting access.
 
 The trusted runtime interprets the table. A community entry cannot add arbitrary executables, scripts or writable BLE endpoints. An unknown operation is a validation failure.
 

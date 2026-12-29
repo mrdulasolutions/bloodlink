@@ -1,0 +1,55 @@
+namespace lamp
+
+// A loopback-only example for a user-supplied bridge. It controls one in-memory
+// level. Replace the two device operations with your own hardware driver.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Call { capability: str, input: str }
+
+fn handle(line: str, mut level: u64) -> str {
+    let .Ok(call) = try std.json.decode<Call>(line) else { return "{}\n" }
+    if call.capability == "brightness.set" {
+        let next = std.num.parse_u64(call.input) ?? 101
+        if next > 100 { return "{}\n" }
+        level = next
+    } else if call.capability != "brightness.read" || !call.input.is_empty() { return "{}\n" }
+    "{\"value\":\"$level\"}\n"
+}
+
+fn serve_one(peer: std.os.Fd, mut level: u64) needs { std.sys.Net, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 3000000000
+    while data.len() < 4096 && std.sys.Clock.now() < until {
+        let n = std.sys.Net.recv_upto(peer,mut data,4096-data.len()) ?? 0
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        if data.byte(data.len()-1) == 10 {
+            let .Ok(line) = try std.text.from_utf8_slice(data.view_of()) else { return }
+            let _ = try std.sys.Net.send(peer,handle(line,mut level))
+            return
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        std.sys.Stdio.write_out("Simulated lamp on loopback. Stop with Ctrl-C.\n./bloodlink connect desk lamp-bridge tcp:127.0.0.1:$port\n")?
+        let level = 0u64
+        loop {
+            let peer = std.sys.Net.accept(server)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer,true)?
+            serve_one(peer,mut level)
+        }
+    }
+}
+
+test "bridge accepts only supported commands and preserves state on invalid input" {
+    let level = 0u64
+    assert handle(r#"{"capability":"brightness.set","input":"75"}"#,mut level) == "{\"value\":\"75\"}\n"
+    assert handle(r#"{"capability":"brightness.set","input":"101"}"#,mut level) == "{}\n"
+    assert handle(r#"{"capability":"unknown","input":"50"}"#,mut level) == "{}\n"
+    assert handle(r#"{"capability":"brightness.read","input":""}"#,mut level) == "{\"value\":\"75\"}\n"
+}

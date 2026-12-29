@@ -1,0 +1,99 @@
+namespace bloodlink
+
+// GitHub is one source. The host agent can use its own search provider to read
+// websites, manuals, datasheets and repositories, including when this fails.
+@derive(std.Json)
+priv struct RepositoryHit { full_name: str }
+
+@derive(std.Json)
+priv struct RepositoryResults { items: Vec<RepositoryHit> }
+
+priv fn repository_name(value: str) -> bool {
+    let parts = value.split("/")
+    if parts.len() != 2 || value.len() > 150 { return false }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        for c in part.chars() {
+            if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) { continue }
+            if c != 46 && c != 45 && c != 95 { return false }
+        }
+    }
+    true
+}
+
+fn lookup_repositories(mut plan: PublicResearch) needs { http.Client } {
+    plan.github = "unavailable"
+    if public_product(plan.model) != plan.model || plan.model.is_empty() { return }
+    let term = plan.model.replace(" ","+")
+    let url = "https://api.github.com/search/repositories?q=$term+in:name,description,readme&per_page=5"
+    let .Ok(req) = try http.ClientRequest.get(url).with_header("User-Agent","BloodLink") else { return }
+    let timeout = http.ClientTimeout { connect_ms:2500, headers_ms:4000, total_ms:6000, idle_ms:2500 }
+    let .Ok(resp) = try http.Client.execute(req.with_timeout(timeout).with_max_response_bytes(262144)) else { return }
+    if resp.status == 403 || resp.status == 429 { plan.github = "limited"; return }
+    if resp.status != 200 { return }
+    let .Ok(results) = try std.json.decode<RepositoryResults>(resp.text() ?? "") else { return }
+    for item in results.items {
+        if !repository_name(item.full_name) { continue }
+        let link = "https://github.com/${item.full_name}"
+        if !plan.repositories.contains(link) { plan.repositories.push(move link) }
+        if plan.repositories.len() >= 5 { break }
+    }
+    plan.github = if plan.repositories.is_empty() { "no_results" } else { "candidates" }
+}
+
+// Only approved actions are exposed. An adapter name, catalog hit or old reply
+// never establishes that hardware is connected, compatible or live.
+priv fn approved_products(model: str) -> Vec<Available> needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let matches = Vec.new<Available>()
+    for target in connection_targets()? {
+        let .Some(route) = resolve_connection(target)? else { continue }
+        let a = route.adapter
+        if !same_product(model,a.name) && !same_product(model,a.id) { continue }
+        let ids = Vec.new<str>()
+        for op in a.actions { ids.push(op.id.clone()) }
+        matches.push(Available { target:target.clone(), adapter:a.id.clone(), transport:a.transport.clone(),
+            capabilities:move ids, expires:route.expires })
+    }
+    matches
+}
+
+fn add_from_report(plan: PublicResearch, move report: Discovery, selected: bool) -> str {
+    let matches = Vec.new<Discovered>()
+    for d in move report.devices {
+        if selected || same_product(plan.model,d.model_id) || same_product(plan.model,d.model) {
+            matches.push(move d)
+        }
+    }
+    let state = if matches.is_empty() { "identify" } else if matches.len() > 1 { "choose" } else { "review" }
+    let next = if state == "identify" {
+        "Research the public model even when it is offline. Use discover to identify local endpoints. Ask the owner to disambiguate, then repeat add with the selected endpoint in input."
+    } else if state == "choose" {
+        "Ask which device to use. Repeat add with the selected local endpoint in input. Never put a selector into a search."
+    } else {
+        "Research first. Call onboard with the selected target. Compare candidate actions to the sources. If none fits, use draft with an independently tested manifest and fixtures or develop a Blood driver. Ask the owner to review, install and grant only requested actions. Recheck connections before verify or invoke."
+    }
+    "{\"stage\":\"$state\",\"research\":${std.json.encode(plan)},\"local_matches\":${std.json.encode(matches)},\"catalog_valid\":${report.catalog_valid},\"bluetooth_error\":${std.json.encode(report.bluetooth_error)},\"next\":${std.json.encode(next)},\"live_verified\":false}"
+}
+
+fn chat_device(req: Request) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock, http.Client }
+    fails { std.sys.IoError, std.Malformed } {
+    let model = public_product(req.target)
+    if model.is_empty() { return research_brief(req.target) }
+    if !req.capability.is_empty() || !req.expected.is_empty() ||
+       (req.action == "research" && !req.input.is_empty()) {
+        return "Error: specify a public model in target. Only add accepts an optional local selector in input."
+    }
+    let plan = public_plan(model)
+    lookup_repositories(mut plan)
+    if req.action == "research" { return std.json.encode(plan) }
+    if req.input.is_empty() {
+        let approved = approved_products(model)?
+        if !approved.is_empty() {
+            let stage = if approved.len() > 1 { "choose" } else { "approved" }
+            return "{\"stage\":\"$stage\",\"research\":${std.json.encode(plan)},\"connections\":${std.json.encode(approved)},\"live_verified\":false,\"next\":\"Confirm the intended connection if ambiguous. Check the sources and call capabilities on the chosen @target. Verify only the authorized operation before reporting it works.\"}"
+        }
+    }
+    let report = discovery_for(req.input,model)?
+    add_from_report(plan,move report,!req.input.is_empty())
+}

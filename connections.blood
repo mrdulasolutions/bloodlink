@@ -1,0 +1,168 @@
+namespace bloodlink
+
+// The local owner pairs a private endpoint with exact reviewed manifest bytes.
+// Agents address the resulting connection by @name, never by a path or host.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Connection {
+    target: str
+    adapter: str
+    digest: str
+    endpoint: str
+    baud: u64
+    only: Vec<str>
+    expires: i64
+}
+
+struct Route {
+    adapter: Adapter
+    endpoint: str
+    baud: u64
+    profile_key: str
+    expires: i64
+}
+
+fn connection_name(target: str) -> bool {
+    target.starts_with("@") && valid_adapter_id(target[1..target.len()])
+}
+
+fn endpoint_matches(adapter: Adapter, endpoint: str, baud: u64) -> bool {
+    if adapter.transport == "serial" {
+        if !endpoint.starts_with("serial:") || !serial_name(endpoint[7..endpoint.len()]) || serial_speed(baud) == 0 { return false }
+    } else {
+        if baud != 0 { return false }
+        if adapter.transport == "network" {
+            if tcp_address(endpoint).is_none() { return false }
+        } else if adapter.transport == "usb" {
+            if !endpoint.starts_with("usb:") { return false }
+        } else if adapter.transport == "ble" {
+            if std.os.target() is .MacOs { if !mac_selector(endpoint) { return false } }
+            else if !(std.os.target() is .Linux) || !ble_valid(endpoint) { return false }
+        } else { return false }
+    }
+    // Do not let a transport label turn a synthetic action into hardware evidence.
+    for action in adapter.actions {
+        if action.op == "literal" || action.op == "number.scale" || action.op == "text.prefix" { return false }
+    }
+    true
+}
+
+fn restrict_actions(mut adapter: Adapter, only: Vec<str>) -> bool {
+    if only.is_empty() { return true }
+    let selected = Vec.new<Operation>()
+    for op in adapter.actions {
+        if only.contains(op.id) {
+            selected.push(Operation { id: op.id.clone(), op: op.op.clone(), value: op.value.clone() })
+        }
+    }
+    if selected.len() != only.len() { return false }
+    adapter.actions = move selected
+    true
+}
+
+fn connect_device(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let restricted = args.len() >= 6 && args[args.len()-2] == "--only"
+    let count = if restricted { args.len()-2 } else { args.len() }
+    if count < 4 || count > 5 || !valid_adapter_id(args[1]) {
+        return "Error: connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]"
+    }
+    let target = "@${args[1]}"
+    let raw = registered_bytes(args[2])?
+    let .Some(a) = parse_adapter(raw) else { return "Error: install and review the adapter first" }
+    if a.id != args[2] { return "Error: adapter ID mismatch" }
+    let endpoint = args[3]
+    let only = Vec.new<str>()
+    if restricted {
+        for key in args[args.len()-1].split(",") { only.push(key.clone()) }
+        if only.is_empty() || !restrict_actions(mut a,only) { return "Error: expected unique, declared capabilities after --only" }
+    }
+    if count == 5 && a.transport != "serial" { return "Error: baud applies only to serial ports" }
+    let baud = if count == 5 { std.num.parse_u64(args[4]) ?? 0 } else if a.transport == "serial" { 9600u64 } else { 0u64 }
+    if !endpoint_matches(a,endpoint,baud) { return "Error: incompatible adapter, endpoint or baud rate" }
+    if a.transport == "usb" && usb_lookup(endpoint)?.starts_with("Error:") { return "Error: no matching USB device" }
+    if a.transport == "serial" && !serial_list().contains(endpoint) { return "Error: no matching serial port" }
+    if !sdk_dir(".local",true) || !sdk_dir(".local/connections",true) { return "Error: cannot prepare private connections directory" }
+    let path = ".local/connections/$target.json"
+    if std.sys.Fs.exists(path)? && resolve_connection(target)?.is_some() { return "Error: revoke the existing connection first" }
+    let c = Connection { target: target.clone(), adapter: a.id.clone(), digest: registry_digest(raw),
+        endpoint: endpoint.clone(), baud, only: move only, expires: epoch()+3600 }
+    std.sys.Fs.write_atomic(path,std.json.encode(c))?
+    std.json.encode(c)
+}
+
+fn resolve_connection(target: str) -> Option<Route> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if !connection_name(target) { return .None }
+    let raw = sdk_read(".local/connections/$target.json",8192)
+    let .Ok(c) = try std.json.decode<Connection>(raw) else { return .None }
+    if c.target != target || c.expires <= epoch() { return .None }
+    let manifest = registered_bytes(c.adapter)?
+    if registry_digest(manifest) != c.digest { return .None }
+    let .Some(a) = parse_adapter(manifest) else { return .None }
+    if a.id != c.adapter || !restrict_actions(mut a,c.only) || !endpoint_matches(a,c.endpoint,c.baud) { return .None }
+    .Some(Route { adapter: move a, endpoint: move c.endpoint, baud: c.baud,
+        profile_key: registry_digest(raw), expires: c.expires })
+}
+
+fn connection_targets() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let targets = Vec.new<str>()
+    if std.sys.Fs.exists(".local/connections")? {
+        for file in std.sys.Fs.list(".local/connections")? {
+            if !file.name.ends_with(".json") { continue }
+            let target = file.name[0..file.name.len()-5]
+            if connection_name(target) { targets.push(target.clone()) }
+        }
+    }
+    targets.sort()
+    targets
+}
+
+@derive(std.Json)
+struct Available {
+    target: str
+    adapter: str
+    transport: str
+    capabilities: Vec<str>
+    expires: i64
+}
+
+fn connections() -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    connections_for(connection_targets()?)?
+}
+
+fn connections_for(targets: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let result = Vec.new<Available>()
+    for target in targets {
+        let .Some(route) = resolve_connection(target)? else { continue }
+        let ids = Vec.new<str>()
+        for action in route.adapter.actions { ids.push(action.id.clone()) }
+        result.push(Available { target: target.clone(), adapter: route.adapter.id.clone(),
+            transport: route.adapter.transport.clone(), capabilities: move ids, expires: route.expires })
+    }
+    std.json.encode(result)
+}
+
+fn revoke_connection(target: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !connection_name(target) { return "Error: use revoke @name or revoke to end all grants" }
+    let path = ".local/connections/$target.json"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    "{\"revoked\":\"$target\"}"
+}
+
+fn bound_call(route: Route, op: Operation, input: str) -> str
+    needs { BlueBus, MacBle, std.sys.Fs, std.sys.Clock, SerialPort, std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    if route.expires <= epoch() { return "Error: expired connection" }
+    let endpoint = route.endpoint
+    if route.adapter.transport == "network" || route.adapter.transport == "serial" {
+        return stream_call(endpoint,route.baud,op,input)
+    }
+    if !input.is_empty() { return "Error: this capability takes no input" }
+    if op.op == "usb.field" || op.op == "usb.describe" {
+        let info = usb_lookup(endpoint)?
+        if info.starts_with("Error:") { return move info }
+        if op.op == "usb.field" { return usb_value(op.value,info) }
+        // Keep the physical selector local when using a named connection.
+        let .Ok(device) = try std.json.decode<SdkUsbInfo>(info) else { return "Error: invalid USB descriptor" }
+        return std.json.encode(device)
+    }
+    ble_operation(endpoint,op.op)
+}
