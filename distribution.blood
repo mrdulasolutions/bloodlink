@@ -1,30 +1,57 @@
 namespace bloodlink
 
-// Git and gh run with explicit argv. Only local CLI entry points reach these functions.
-fn catalog_exec(dir:str, executable:str, args:Vec<str>) -> str needs {std.sys.Process} {
-    let cmd=std.sys.command(executable)
-    cmd.cwd=dir.clone()
-    cmd.args=args.clone()
-    cmd.timeout_ns=45000000000
-    let .Ok(output)=try std.sys.Process.run_status(cmd) else {return "Error: $executable unavailable or timed out"}
-    if output.status is .Code {code} {
-        if code==0 {return output.stdout.trim()}
-    }
-    "Error: $executable failed. Check network, Git identity and authentication."
+// Requests with credentials are confined to the GitHub API. Raw catalog reads
+// never use a token. ClientFetch performs a single hop without redirects.
+fn github(path: str, token: str, body: str) -> str needs { http.Client } {
+    let url = "https://api.github.com/$path"
+    let query = if body.is_empty() { http.ClientRequest.get(url) }
+        else { http.ClientRequest.post(url).with_json_body(body) }
+    let .Ok(agent) = try query.with_header("User-Agent", "BloodLink") else { return "" }
+    let .Ok(req) = try agent.with_bearer(token) else { return "" }
+    let .Ok(resp) = try http.Client.execute(req.with_max_response_bytes(1048576)) else { return "" }
+    if !resp.is_ok() { return "" }
+    resp.text() ?? ""
 }
 
-fn update_catalog(args:Vec<str>, work:str) -> str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+fn catalog_read(revision: str, id: str, limit: u64) -> str needs { http.Client } {
+    let url = "https://raw.githubusercontent.com/mrdulasolutions/bloodlink-registry/$revision/catalog/$id.json"
+    let req = http.ClientRequest.get(url).with_max_response_bytes(limit)
+    let .Ok(resp) = try http.Client.execute(req) else { return "" }
+    if resp.status != 200 { return "" }
+    resp.text() ?? ""
+}
+
+// Pin and parse the index *before* constructing any paths. Validate every
+// record while staging, then reproduce the complete canonical index on disk.
+fn stage_catalog(dir: str, revision: str, pin: str) -> bool
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    if !usb_hex(revision,40) { return false }
+    let index = catalog_read(revision, "index", 262144)
+    let digest = registry_digest(index)
+    if !pin.is_empty() && digest != pin { return false }
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse(index) else { return false }
+    if keys.len() == 0 || keys.len() > 512 { return false }
+    std.sys.Fs.create_dir_mode(dir,448)?
+    std.sys.write_text("$dir/index.json",index)?
+    for i in 0..keys.len() {
+        let id = keys[i]
+        let .Str { value } = values[i] else { return false }
+        if !valid_adapter_id(id) || !usb_hex(value,64) { return false }
+        let path = "$dir/$id.json"
+        if std.sys.Fs.exists(path)? { return false }
+        let raw = catalog_read(revision, id, 16384)
+        if registry_digest(raw) != value { return false }
+        std.sys.write_text(path,raw)?
+    }
+    catalog_valid(dir,digest)?
+}
+fn update_catalog(args:Vec<str>, work:str) -> str needs {std.sys.Fs,http.Client} fails {std.sys.IoError,std.Malformed} {
     let pinned="f0fac0a245ee9d0abfa7c6df144f4e7bab44cc2943e3157f17d929f046cbb9b2"
     let revision=if args.len()==1 {"59d51635439026e406001a4731ef0e8bca894c19"} else if args.len()==3 {args[1].clone()} else {return "Error: update [REVISION SHA256]"}
     let pin=if args.len()==1 {pinned} else {args[2].clone()}
     if !usb_hex(revision,40) || !usb_hex(pin,64) {return "Error: invalid catalog pins"}
-    let source="https://github.com/mrdulasolutions/bloodlink-registry.git"
-    let cloned=catalog_exec("","git",["clone","--quiet","--no-checkout",source,work.clone()])
-    if cloned.starts_with("Error:") {return move cloned}
-    let restored=catalog_exec(work,"git",["restore","--source",revision.clone(),"--worktree","--","catalog"])
-    if restored.starts_with("Error:") {return move restored}
     let path="$work/catalog"
-    if !catalog_valid(path,pin)? {return "Error: registry verification failed"}
+    if !stage_catalog(path,revision,pin)? {return "Error: registry download or verification failed"}
     let active=".local/catalog"
     if std.sys.Fs.exists(active)? {
         if std.sys.Fs.stat(active)?.kind!=.Dir {return "Error: invalid cache directory"}
@@ -38,36 +65,74 @@ fn update_catalog(args:Vec<str>, work:str) -> str needs {std.sys.Fs,std.sys.Proc
     "{\"sha256\":\"${pin}\",\"revision\":\"${revision}\"}"
 }
 
-fn submit_manifest(work:str, raw:str, id:str) -> str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
-    let repo="mrdulasolutions/bloodlink-registry"
-    let login=catalog_exec("","gh",["api","user","--jq",".login"])
-    if login.is_empty() || login.starts_with("Error:") {return "Error: sign in with gh first"}
-    let clone=catalog_exec("","git",["clone","--depth=1","--branch","main","https://github.com/$repo.git",work.clone()])
-    if clone.starts_with("Error:") {return move clone}
-    let dir="$work/catalog"
-    if std.sys.Fs.stat(dir)?.kind!=.Dir || std.sys.Fs.exists("$dir/$id.json")? {return "Error: use manual review for existing records"}
-    let current=registry_digest(std.sys.Fs.read_text("$dir/index.json")?)
-    if !catalog_valid(dir,current)? {return "Error: invalid upstream catalog"}
+fn api_field(raw: str, key: str) -> str {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(field) = try root.field(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+fn api_nested(raw: str, key: str, field: str) -> str {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(parent) = try root.field(key) else { return "" }
+    let .Ok(inner) = try parent.field(field) else { return "" }
+    inner.as_str() ?? ""
+}
+
+// Only the two validated files enter the commit. Using the Git data API
+// avoids a local checkout, user Git hooks and accidental staging of profiles.
+fn submit_manifest(work: str, raw: str, id: str, token: str) -> str
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    if token.is_empty() { return "Error: set GH_TOKEN or GITHUB_TOKEN to submit" }
+    let upstream = "mrdulasolutions/bloodlink-registry"
+    let repo = "repos/$upstream"
+    let login = api_field(github("user",token,""),"login")
+    if login.is_empty() { return "Error: check GitHub token and network" }
+    let head = api_nested(github("$repo/git/ref/heads/main",token,""),"object","sha")
+    if !usb_hex(head,40) { return "Error: cannot resolve registry main" }
+    let base = github("$repo/git/commits/$head",token,"")
+    let revision = api_field(base,"sha")
+    let parent = api_nested(base,"tree","sha")
+    if revision != head || !usb_hex(parent,40) { return "Error: cannot resolve registry main" }
+
+    let dir = "$work/catalog"
+    if !stage_catalog(dir,revision,"")? { return "Error: invalid upstream catalog" }
+    if std.sys.Fs.exists("$dir/$id.json")? { return "Error: use manual review for existing records" }
     std.sys.write_text("$dir/$id.json",raw)?
-    let hash=rebuild_index(dir)?
-    if hash.starts_with("Error:") {return move hash}
-    let branch="adapter/$id-${hash[0..12]}"
-    let add=catalog_exec(work,"git",["add","--","catalog/$id.json","catalog/index.json"])
-    if add.starts_with("Error:") {return move add}
-    let commit=catalog_exec(work,"git",["commit","-m","Register $id"])
-    if commit.starts_with("Error:") {return move commit}
-    if login!="mrdulasolutions" {
-        let fork=catalog_exec(work,"gh",["repo","fork",repo.clone(),"--clone=false","--remote=false"])
-        if fork.starts_with("Error:") {return move fork}
+    let hash = rebuild_index(dir)?
+    if hash.starts_with("Error:") { return move hash }
+    let branch = "adapter/$id-${hash[0..12]}"
+    let dest = "repos/$login/bloodlink-registry"
+    if dest != repo {
+        let fork = github(dest,token,"")
+        if fork.is_empty() {
+            let created = github("$repo/forks",token,"{}")
+            if api_field(created,"full_name") != "$login/bloodlink-registry" {
+                return "Error: cannot create your registry fork"
+            }
+        } else if api_nested(fork,"parent","full_name") != upstream {
+            return "Error: destination is not a registry fork"
+        }
     }
-    let push=catalog_exec(work,"git",["push","https://github.com/$login/bloodlink-registry.git","HEAD:refs/heads/$branch"])
-    if push.starts_with("Error:") {return move push}
-    let pr=catalog_exec(work,"gh",["pr","create","--repo",repo.clone(),"--base","main","--head","${login}:$branch","--title","Register $id","--body","Review declared operations, fixtures and permissions. Index SHA-256 $hash"])
-    if pr.starts_with("Error:") {return "Error: branch $branch pushed but PR creation failed"}
+
+    let manifest = std.json.encode(raw)
+    let index = std.json.encode(std.sys.Fs.read_text("$dir/index.json")?)
+    let file = "{\"path\":\"catalog/$id.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":$manifest}"
+    let listing = "{\"path\":\"catalog/index.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":$index}"
+    let tree_body = "{\"base_tree\":\"$parent\",\"tree\":[$file,$listing]}"
+    let tree = api_field(github("$dest/git/trees",token,tree_body),"sha")
+    if !usb_hex(tree,40) { return "Error: cannot stage files. Check token permissions or retry once fork is ready." }
+    let commit_body = "{\"message\":\"Register $id\",\"tree\":\"$tree\",\"parents\":[\"$revision\"]}"
+    let sha = api_field(github("$dest/git/commits",token,commit_body),"sha")
+    if !usb_hex(sha,40) { return "Error: cannot create adapter commit" }
+    let ref_body = "{\"ref\":\"refs/heads/$branch\",\"sha\":\"$sha\"}"
+    if github("$dest/git/refs",token,ref_body).is_empty() { return "Error: cannot create branch $branch" }
+    let request = "{\"title\":\"Register $id\",\"head\":\"${login}:$branch\",\"base\":\"main\",\"body\":\"Review declared operations, fixtures and permissions. Index SHA-256 $hash\"}"
+    let pr = api_field(github("$repo/pulls",token,request),"html_url")
+    if !pr.starts_with("https://github.com/$upstream/pull/") { return "Error: branch $branch pushed but PR creation failed" }
     move pr
 }
 
-fn distribution(args:Vec<str>)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+fn distribution(args:Vec<str>)->str needs {std.sys.Fs,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     let work=".local/transfer-${std.sys.Clock.now()}"
     if args.len()>1 && args[1]=="--help" {return "update [REVISION SHA256] | publish FILE [--submit]"}
     std.sys.Fs.make_dir_all(".local")?
@@ -78,7 +143,8 @@ fn distribution(args:Vec<str>)->str needs {std.sys.Fs,std.sys.Process,std.sys.Cl
         if bundled_adapter(a.id) {return "Error: reserved built-in adapter"}
         if args.len()==2 {return "{\"submitted\":false,\"sha256\":\"${registry_digest(raw)}\",\"manifest\":${raw}}"}
         std.sys.Fs.create_dir_mode(work,448)?
-        let result=submit_manifest(work,raw,a.id) ?? "Error: failed to stage submission"
+        let token=std.sys.Env.var("GH_TOKEN") ?? (std.sys.Env.var("GITHUB_TOKEN") ?? "")
+        let result=submit_manifest(work,raw,a.id,token) ?? "Error: failed to stage submission"
         std.sys.Fs.remove_tree(work)?
         return move result
     }

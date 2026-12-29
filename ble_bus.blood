@@ -1,0 +1,178 @@
+namespace bloodlink
+
+// Linux LP64 sd-bus ABI. Message-owned strings and Unix file descriptors
+// are only borrowed until the owning reply is unreferenced.
+@repr(C)
+struct NotifyPoll { fd: i32, events: i16, returned: i16 }
+
+extern service BlueBus {
+    fn connect(mut bus: u64) -> i32 = "sd_bus_open_system"
+    fn disconnect(bus: u64) -> u64 = "sd_bus_flush_close_unref"
+    fn method(bus: u64, mut msg: u64, destination: std.ffi.CStr, @ptr path: [u8], iface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
+    fn send(bus: u64, msg: u64, timeout_us: u64, error: u64, mut reply: u64) -> i32 = "sd_bus_call"
+    fn release(msg: u64) -> u64 = "sd_bus_message_unref"
+    fn enter(msg: u64, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_enter_container"
+    fn leave(msg: u64) -> i32 = "sd_bus_message_exit_container"
+    fn skip(msg: u64, signature: std.ffi.CStr) -> i32 = "sd_bus_message_skip"
+    fn basic(msg: u64, kind: u8, mut value: u64) -> i32 = "sd_bus_message_read_basic"
+    fn begin(msg: u64, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
+    fn end(msg: u64) -> i32 = "sd_bus_message_close_container"
+    fn string(msg: u64, kind: u8, value: std.ffi.CStr) -> i32 = "sd_bus_message_append_basic"
+    fn array(msg: u64, kind: u8, bytes: [u8]) -> i32 = "sd_bus_message_append_array"
+    fn copy_text(@ptr mut dest: [u8], src: u64, max: u64) -> u64 = "strncpy"
+    fn wait(mut item: NotifyPoll, count: u64, timeout_ms: i32) -> i32 = "poll"
+    fn receive(fd: i32, mut bytes: [u8]) -> i64 = "read"
+}
+
+// D-Bus signatures for strings, object paths, booleans, descriptors,
+// byte arrays, dictionaries, arrays and variants.
+priv const DB_STRING: u8 = 115
+priv const DB_OBJECT: u8 = 111
+priv const DB_BOOL: u8 = 98
+priv const DB_FD: u8 = 104
+priv const DB_BYTE: u8 = 121
+priv const DB_DICT: u8 = 101
+priv const DB_ARRAY: u8 = 97
+priv const DB_VARIANT: u8 = 118
+
+fn blue_release(msg: u64) needs { BlueBus } { let _ = BlueBus.release(msg) }
+fn blue_close(bus: u64) needs { BlueBus } { let _ = BlueBus.disconnect(bus) }
+
+priv fn blue_option(msg: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> bool needs { BlueBus } {
+    BlueBus.begin(msg, DB_DICT, c"sv") >= 0 &&
+        BlueBus.string(msg, DB_STRING, key) >= 0 &&
+        BlueBus.begin(msg, DB_VARIANT, c"s") >= 0 &&
+        BlueBus.string(msg, DB_STRING, value) >= 0 &&
+        BlueBus.end(msg) >= 0 && BlueBus.end(msg) >= 0
+}
+
+// Every operation uses the same system bus connection, keeping discovery,
+// GATT ownership and notification file descriptors bound to this caller.
+enum BlueRequest { Snapshot, Filter, Scan, Stop, Connect, Disconnect, Acquire, Write }
+
+fn blue_call(bus: u64, path: str, op: BlueRequest, payload: [u8]) -> u64 needs { BlueBus } {
+    let iface = match op {
+        .Snapshot => c"org.freedesktop.DBus.ObjectManager",
+        .Filter => c"org.bluez.Adapter1",
+        .Scan => c"org.bluez.Adapter1",
+        .Stop => c"org.bluez.Adapter1",
+        .Connect => c"org.bluez.Device1",
+        .Disconnect => c"org.bluez.Device1",
+        .Acquire => c"org.bluez.GattCharacteristic1",
+        .Write => c"org.bluez.GattCharacteristic1"
+    }
+    let method = match op {
+        .Snapshot => c"GetManagedObjects",
+        .Filter => c"SetDiscoveryFilter",
+        .Scan => c"StartDiscovery",
+        .Stop => c"StopDiscovery",
+        .Connect => c"Connect",
+        .Disconnect => c"Disconnect",
+        .Acquire => c"AcquireNotify",
+        .Write => c"WriteValue"
+    }
+    let nul_path = std.bytes.Bytes.new()
+    nul_path.push_str(path)
+    nul_path.push_byte(0)
+    let msg = 0u64
+    if BlueBus.method(bus, mut msg, c"org.bluez", nul_path.view_of(), iface, method) < 0 { return 0 }
+    defer blue_release(msg)
+    if op is .Write && BlueBus.array(msg, DB_BYTE, payload) < 0 { return 0 }
+    if op is .Acquire || op is .Write || op is .Filter {
+        if BlueBus.begin(msg, DB_ARRAY, c"{sv}") < 0 { return 0 }
+        if op is .Write && !blue_option(msg, c"type", c"request") { return 0 }
+        if op is .Filter && !blue_option(msg, c"Transport", c"le") { return 0 }
+        if BlueBus.end(msg) < 0 { return 0 }
+    }
+    let timeout = if op is .Connect { 16000000u64 } else { 4000000u64 }
+    let reply = 0u64
+    if BlueBus.send(bus, msg, timeout, 0, mut reply) < 0 { return 0 }
+    reply
+}
+
+fn blue_op(bus: u64, path: str, op: BlueRequest) -> bool needs { BlueBus } {
+    let reply = blue_call(bus, path, op, "")
+    if reply == 0 { return false }
+    blue_release(reply)
+    true
+}
+
+struct BlueObject {
+    path: str, iface: str, address: str, name: str, connected: bool,
+    service: str, uuid: str, flags: Vec<str>
+}
+
+priv fn blue_text(msg: u64, kind: u8) -> str needs { BlueBus } {
+    let ptr = 0u64
+    if BlueBus.basic(msg, kind, mut ptr) <= 0 || ptr == 0 { return "" }
+    let data = std.bytes.Bytes.new()
+    data.resize(1024, 0)
+    let _ = BlueBus.copy_text(mut data.slice_mut(0, 1024), ptr, 1024)
+    for i in 0..1024u64 {
+        if data.byte(i) == 0 { return std.text.from_utf8_slice(data.view_of()[0..i]) ?? "" }
+    }
+    ""
+}
+
+priv fn blue_properties(msg: u64, mut obj: BlueObject) -> bool needs { BlueBus } {
+    if BlueBus.enter(msg, DB_ARRAY, c"{sv}") <= 0 { return false }
+    while BlueBus.enter(msg, DB_DICT, c"sv") > 0 {
+        let key = blue_text(msg, DB_STRING)
+        if key == "Address" || key == "Name" || key == "UUID" {
+            if BlueBus.enter(msg, DB_VARIANT, c"s") <= 0 { return false }
+            let text = blue_text(msg, DB_STRING)
+            if key == "Address" { obj.address = move text }
+            else if key == "Name" { obj.name = move text }
+            else { obj.uuid = move text }
+        } else if key == "Service" {
+            if BlueBus.enter(msg, DB_VARIANT, c"o") <= 0 { return false }
+            obj.service = blue_text(msg, DB_OBJECT)
+        } else if key == "Flags" {
+            if BlueBus.enter(msg, DB_VARIANT, c"as") <= 0 || BlueBus.enter(msg, DB_ARRAY, c"s") <= 0 { return false }
+            loop {
+                let flag = blue_text(msg, DB_STRING)
+                if flag.is_empty() { break }
+                obj.flags.push(move flag)
+            }
+            if BlueBus.leave(msg) < 0 { return false }
+        } else if key == "Connected" {
+            let value = 0u64
+            if BlueBus.enter(msg, DB_VARIANT, c"b") <= 0 || BlueBus.basic(msg, DB_BOOL, mut value) <= 0 { return false }
+            obj.connected = value != 0
+        } else {
+            if BlueBus.skip(msg, c"v") < 0 || BlueBus.leave(msg) < 0 { return false }
+            continue
+        }
+        if BlueBus.leave(msg) < 0 || BlueBus.leave(msg) < 0 { return false }
+    }
+    BlueBus.leave(msg) >= 0
+}
+
+fn blue_objects(bus: u64) -> Vec<BlueObject> needs { BlueBus } {
+    let msg = blue_call(bus, "/", .Snapshot, "")
+    let objects = Vec.new<BlueObject>()
+    if msg == 0 { return objects }
+    defer blue_release(msg)
+    if BlueBus.enter(msg, DB_ARRAY, c"{oa{sa{sv}}}") <= 0 { return objects }
+    while BlueBus.enter(msg, DB_DICT, c"oa{sa{sv}}") > 0 {
+        let path = blue_text(msg, DB_OBJECT)
+        if BlueBus.enter(msg, DB_ARRAY, c"{sa{sv}}") <= 0 { break }
+        while BlueBus.enter(msg, DB_DICT, c"sa{sv}") > 0 {
+            let iface = blue_text(msg, DB_STRING)
+            if iface == "org.bluez.Adapter1" || iface == "org.bluez.Device1" || iface == "org.bluez.GattService1" || iface == "org.bluez.GattCharacteristic1" {
+                let obj = BlueObject {path: path.clone(), iface: move iface, address:"", name:"", connected:false, service:"", uuid:"", flags: Vec.new<str>()}
+                if !blue_properties(msg, mut obj) { return Vec.new<BlueObject>() }
+                objects.push(move obj)
+            } else if BlueBus.skip(msg, c"a{sv}") < 0 { return Vec.new<BlueObject>() }
+            if BlueBus.leave(msg) < 0 { return Vec.new<BlueObject>() }
+        }
+        if BlueBus.leave(msg) < 0 || BlueBus.leave(msg) < 0 { return Vec.new<BlueObject>() }
+    }
+    objects
+}
+
+fn blue_fd(reply: u64) -> i32 needs { BlueBus } {
+    let fd = 0u64
+    if BlueBus.basic(reply, DB_FD, mut fd) <= 0 || fd > 2147483647 { return -1 }
+    fd.to_i32()
+}

@@ -18,10 +18,18 @@ jobs:
           mkdir compiler
           tar xzf blood.tar.gz -C compiler
           dirname "$(find "$PWD/compiler" -name blood -type f -print -quit)" >> "$GITHUB_PATH"
-      - name: Test the native CLI and MCP from an isolated workspace
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y libsystemd-dev
+      - run: blood check
+      - run: blood test
+      - run: blood build --opt 1 -o bloodlink
+      - run: blood run tests/acceptance.blood
+      - name: Package tested runtime and bundled adapters
         run: |
-          blood --version
-          make bundle
+          mkdir dist
+          git ls-files -z | tar -czf dist/bloodlink-linux-x86_64.tar.gz bloodlink --null -T -
+          cd dist
+          sha256sum bloodlink-linux-x86_64.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bloodlink-linux-x86_64

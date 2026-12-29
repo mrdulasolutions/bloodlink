@@ -1,0 +1,149 @@
+// Exercise only the compiled public interfaces, with a fresh, hardware-free workspace.
+struct Harness {
+    executable: str,
+    dir: str,
+}
+
+struct Mismatch { check: str }
+
+fn expect(ok: bool, check: str) fails { Mismatch } {
+    if !ok { fail Mismatch { check: check.clone() } }
+}
+
+fn command(h: Harness, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(h.executable)
+    cmd.cwd = h.dir.clone()
+    // Ensure offline commands cannot silently depend on tools from the host PATH.
+    cmd.env = .Some(["PATH=/nonexistent", "HOME=${h.dir}"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10_000_000_000
+    cmd
+}
+
+fn cli(h: Harness, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
+    let out = std.sys.Process.run_status(command(h, args))?
+    expect(out.status == .Code { code: 0 }, "bloodlink ${std.text.join(args, " ")}: ${out.stderr}")?
+    out.stdout.trim()
+}
+
+fn rejected(h: Harness, args: Vec<str>, reason: str) needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
+    let out = std.sys.Process.run_status(command(h, args))?
+    expect(out.status == .Code { code: 1 } && out.stderr.contains(reason),
+           "bloodlink ${std.text.join(args, " ")} expected rejection ($reason), got ${out.stderr}")?
+}
+
+fn mcp(h: Harness) -> str needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
+    let requests = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bloodlink","arguments":{"action":"verify","target":"field-probe","capability":"temperature.read","input":"235","expected":"23.5"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bloodlink","arguments":{"action":"approve","target":"AA:BB:CC:DD:EE:FF"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bloodlink","arguments":{"action":"invoke","target":"shelf-label","capability":"label.format","input":"02"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bloodlink","arguments":{"action":"publish"}}}
+"#
+    let child = std.sys.spawn_io(command(h, ["mcp"]), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    if (try child.write_all(requests)).is_err() {
+        child.abort()
+        fail Mismatch { check: "send MCP requests" }
+    }
+    let out = child.close()?
+    expect(out.status == .Code { code: 0 }, "MCP server: ${out.stderr}")?
+    out.stdout.clone()
+}
+
+fn check_mcp(replies: str) fails { std.json.Bad, Mismatch } {
+    let ids = Set.new<u64>()
+    for line in replies.lines() {
+        let reply = std.json.Cursor.new(line)
+        let id = reply.field("id")?.as_u64()?
+        expect(id >= 1 && id <= 6 && ids.insert(id), "unexpected or duplicate RPC id $id")?
+        let result = reply.field("result")?
+        if id == 1 {
+            expect(result.field("serverInfo")?.field("name")?.as_str()? == "bloodlink", "initialize")?
+        } else if id == 2 {
+            expect(result.field("tools")?.index(0)?.field("name")?.as_str()? == "bloodlink", "tools/list")?
+        } else {
+            let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+            if id == 4 || id == 6 {
+                expect(result.field("isError")?.as_bool()? && text.contains("local-only"), "RPC $id must deny privileged actions")?
+            } else {
+                let data = std.json.Cursor.new(text)
+                if id == 3 {
+                    expect(data.field("evidence")?.as_str()? == "fixture_passed", "MCP verification evidence")?
+                }
+                let expected = if id == 3 { "23.5" } else { "Shelf 02" }
+                expect(data.field("value")?.as_str()? == expected, "RPC $id expected $expected")?
+            }
+        }
+    }
+    expect(ids.len() == 6, "missing MCP replies")?
+}
+
+fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    std.sys.Fs.make_dir_all("${h.dir}/catalog")?
+    for entry in std.sys.Fs.list("catalog")? {
+        let path = "catalog/${entry.name}"
+        std.sys.Fs.write("${h.dir}/$path", std.sys.Fs.read(path)?)?
+    }
+    for name in ["labels", "temperature", "usb"] {
+        let path = "examples/$name"
+        std.sys.Fs.make_dir_all("${h.dir}/$path")?
+        for file in ["fixtures.json", "manifest.json"] {
+            std.sys.Fs.write("${h.dir}/$path/$file", std.sys.Fs.read("$path/$file")?)?
+        }
+        let _ = cli(h, ["sdk", "test-file", "$path/manifest.json", "$path/fixtures.json"])?
+    }
+    let _ = cli(h, ["registry", "check"])?
+    let demo = cli(h, ["demo"])?
+    let observation = std.json.Cursor.new(demo).field("observation")?
+    expect(observation.field("evidence")?.as_str()? == "fixture_passed" && observation.field("value")?.as_str()? == "23.5", "demo")?
+    let manifest = ".local/sdk/field-probe/manifest.json"
+    let _ = cli(h, ["sdk", "scaffold", "field-probe"])?
+    let _ = cli(h, ["sdk", "test", "field-probe"])?
+    let plan = cli(h, ["sdk", "plan", "field-probe"])?
+    expect(std.json.Cursor.new(plan).field("stage")?.as_str()? == "research", "research plan")?
+    let preview = cli(h, ["publish", manifest.clone()])?
+    expect(!std.json.Cursor.new(preview).field("submitted")?.as_bool()?, "publish preview")?
+    let _ = cli(h, ["install", manifest.clone()])?
+    let capabilities = cli(h, ["capabilities", "field-probe"])?
+    let actions = std.json.Cursor.new(capabilities).field("actions")?
+    expect(actions.next_elem()?.is_some() && actions.next_elem()?.is_some() && actions.next_elem()?.is_none(), "two actions")?
+    let invoke: Vec<str> = ["invoke", "field-probe", "temperature.read", "235"]
+    let value = cli(h, invoke)?
+    expect(std.json.Cursor.new(value).field("value")?.as_str()? == "23.5", "temperature")?
+    let _ = cli(h, ["verify", "field-probe", "temperature.read", "235", "23.5"])?
+    rejected(h, ["verify", "field-probe", "temperature.read", "235", "123"], "differs")?
+    let profile = cli(h, ["profile", "field-probe"])?
+    expect(std.json.Cursor.new(profile).field("value")?.as_str()? == "23.5", "profile")?
+    let _ = cli(h, ["install", "examples/labels/manifest.json"])?
+    let _ = cli(h, ["verify", "shelf-label", "label.format", "02", "Shelf 02"])?
+    let _ = cli(h, ["install", "examples/usb/manifest.json"])?
+    rejected(h, ["invoke", "desk-inventory", "model.read", "usb:0000:0000:1-1"], "approved USB selector")?
+    check_mcp(mcp(h)?)?
+    let path = "${h.dir}/.local/registry/field-probe.json"
+    let data = std.sys.Fs.read(path)?
+    data.push(32)
+    std.sys.Fs.write(path, data)?
+    rejected(h, invoke, "no installed adapter")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("bloodlink")?
+        defer work.close_quiet()
+        let harness = Harness { executable: std.sys.Fs.resolve("./bloodlink")?, dir: work.path() }
+        try {
+            exercise(harness)?
+        } catch {
+            Mismatch { check } => {
+                std.sys.Stdio.eprintln("Acceptance failure: $check")
+                return 1
+            }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("CLI, SDK, installed adapters, MCP, permissions and tamper checks passed.\n")?
+        0
+    }
+}

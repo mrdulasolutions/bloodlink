@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 preview
+
+- Run `bloodlink mcp` directly. Set the client working directory to the project root. Remove references to the former launcher when upgrading.
+- Build and test with Blood, including the CLI and MCP acceptance suite.
+- Use the system bus directly for Bluetooth and HTTPS for catalog exchange.
+
 ## 0.3.0 preview
 
 - Replaced the Python runtime, registry, workflow and drivers with Blood implementations. The release bundles executable code and data files together.

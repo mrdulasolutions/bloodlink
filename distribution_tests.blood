@@ -1,0 +1,44 @@
+namespace bloodlink
+
+test "staging rejects wrong pins and modified catalog entries" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let rev = "59d51635439026e406001a4731ef0e8bca894c19"
+        let prefix = "/mrdulasolutions/bloodlink-registry/$rev/catalog"
+        let index = "{\"meter\":\"${registry_digest(fixture_manifest())}\"}"
+        http.ClientStubCtrl.on_get("$prefix/index.json",200,index)
+        http.ClientStubCtrl.on_get("$prefix/meter.json",200,"modified")
+        assert !stage_catalog("bad-pin",rev,registry_digest("wrong"))?
+        assert !std.sys.Fs.exists("bad-pin")?
+        http.ClientStubCtrl.on_get("$prefix/index.json",200,index)
+        assert !stage_catalog("modified",rev,registry_digest(index))?
+        assert std.sys.Fs.exists("modified/index.json")?
+        assert !std.sys.Fs.exists("modified/meter.json")?
+    }
+}
+
+test "explicit submission builds a branch and PR via stubbed GitHub" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let rev = "59d51635439026e406001a4731ef0e8bca894c19"
+        let prefix = "/mrdulasolutions/bloodlink-registry/$rev/catalog"
+        let repo = "/repos/mrdulasolutions/bloodlink-registry"
+        let dest = "/repos/contributor/bloodlink-registry"
+        let index = "{\"meter\":\"${registry_digest(fixture_manifest())}\"}"
+        let pr = "https://github.com/mrdulasolutions/bloodlink-registry/pull/123"
+        http.ClientStubCtrl.on_get("/user",200,"{\"login\":\"contributor\"}")
+        http.ClientStubCtrl.on_get("$repo/git/ref/heads/main",200,"{\"object\":{\"sha\":\"$rev\"}}")
+        http.ClientStubCtrl.on_get("$repo/git/commits/$rev",200,"{\"tree\":{\"sha\":\"$rev\"},\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_get("$prefix/index.json",200,index)
+        http.ClientStubCtrl.on_get("$prefix/meter.json",200,fixture_manifest())
+        http.ClientStubCtrl.on_get(dest,404,"{}")
+        http.ClientStubCtrl.on_post("$repo/forks",202,"{\"full_name\":\"contributor/bloodlink-registry\"}")
+        http.ClientStubCtrl.on_post("$dest/git/trees",201,"{\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_post("$dest/git/commits",201,"{\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_post("$dest/git/refs",201,"{}")
+        http.ClientStubCtrl.on_post("$repo/pulls",201,"{\"html_url\":\"$pr\"}")
+        let raw = fixture_manifest().replace("meter","sensor")
+        std.sys.Fs.make_dir_all("work")?
+        assert submit_manifest("work",raw,"sensor","")?.starts_with("Error:")
+        assert submit_manifest("work",raw,"sensor","stub")? == pr
+        assert std.sys.Fs.read_text("work/catalog/sensor.json")? == raw
+    }
+}

@@ -7,15 +7,15 @@ fn allowed(action:str)->bool {
     false
 }
 
-fn execute(req:Request)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+fn execute(req:Request)->str needs {std.sys.Fs,BlueBus,std.sys.Clock} {
     if !allowed(req.action) {return "Error: unknown or local-only action"}
     let reply: std.Option<str> = try perform(req)
     reply ?? "Error: check device access, profile and local catalog files"
 }
 
-fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.3 | A device runtime for agents
+        return r#"BloodLink 0.4 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   demo                                      Run a virtual sensor check
   devices | registry                        Discover hardware or list adapters
@@ -33,8 +33,8 @@ Usage: bloodlink COMMAND [ARGUMENTS]
 Example: bloodlink verify demo-sensor temperature.read 235 23.5"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.3.0"}
-    if cmd=="doctor" {return "{\"version\":\"0.3.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?}}"}
+    if cmd=="--version" {return "BloodLink 0.4.0"}
+    if cmd=="doctor" {return "{\"version\":\"0.4.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?}}"}
     if cmd=="approve" && args.len()==2 {return permission(args[1])?}
     if cmd=="revoke" && args.len()==1 {return permission("")?}
     if cmd=="sdk" {return sdk(args.slice(1,args.len()).view_of())}
@@ -46,7 +46,7 @@ Example: bloodlink verify demo-sensor temperature.read 235 23.5"#
 }
 
 pub fn main()->u8 fails {std.sys.IoError} {
-    provide {std.sys.Host} {
+    provide {std.sys.Host, BlueBus, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default())} {
         let args=std.os.args()
         if args.len()==1 && args[0]=="mcp" {return serve()}
         let output:std.Option<str>=try cli(args)

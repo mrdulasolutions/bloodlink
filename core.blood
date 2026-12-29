@@ -52,7 +52,7 @@ fn permission(target:str) -> str needs {std.sys.Clock,std.sys.Fs} fails {std.sys
     move raw
 }
 
-fn inventory()->str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+fn inventory()->str needs {std.sys.Fs,BlueBus,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     let usb=std.json.encode(usb_list("/sys/bus/usb/devices")?)
     let ble=ble_devices()
     let devices=if ble.starts_with("Error:") {std.json.encode(ble)} else {ble.clone()}
@@ -60,7 +60,7 @@ fn inventory()->str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,st
     "{\"usb\":${usb},\"ble\":${devices},\"adapters\":${installed}}"
 }
 
-fn run_op(target:str, operation:Operation, input:str)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+fn run_op(target:str, operation:Operation, input:str)->str needs {BlueBus,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
     let op=operation.op
     if op=="literal" || op=="number.scale" || op=="text.prefix" {
         let value=virtual_call(op,operation.value,input)
@@ -84,7 +84,7 @@ fn run_op(target:str, operation:Operation, input:str)->str needs {std.sys.Proces
     "Error: unsupported operation"
 }
 
-fn perform(req:Request)->str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+fn perform(req:Request)->str needs {BlueBus,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
     let cmd=req.action
     if cmd=="permissions" { return std.json.encode(grant()) }
     if cmd=="devices" { return inventory()? }

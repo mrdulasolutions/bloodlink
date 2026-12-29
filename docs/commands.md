@@ -29,12 +29,12 @@ Hardware actions can default to the approved selector. With an installed USB fie
 | `registry --help` | Show local registry operations and [index tools](../REGISTRY.md) |
 | `search [TERM]`, `install ID` | Search the active snapshot or install an indexed record |
 | `install FILE.json [SHA256]` | Import a reviewed manifest under a new immutable ID |
-| `update [REVISION SHA256]` | Verify and activate a registry checkout with Git. Use both full pins for another reviewed snapshot |
-| `publish FILE [--submit]` | Preview locally or submit a new record via Git and gh |
+| `update [REVISION SHA256]` | Download and verify a catalog snapshot over HTTPS. Use both full pins for another reviewed snapshot |
+| `publish FILE [--submit]` | Preview locally or submit a new record via GitHub HTTPS |
 
 ## Troubleshooting
 
-- **No BLE peers** — verify the controller is on with `bluetoothctl show` and check the [driver requirements](mentra.md).
+- **No BLE peers** — verify the controller is powered on and check the [driver requirements](mentra.md).
 - **USB selector missing** — check the current port in `devices` and reapprove if it changed.
 - **Unknown adapter** — compare `search` with `registry`. A search hit still requires installation.
 - **Catalog mismatch** — check trusted pins. Never replace pins simply to suppress a warning.

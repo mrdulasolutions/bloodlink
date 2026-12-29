@@ -7,7 +7,7 @@ BloodLink is a local hardware runtime written in Blood. An agent can discover de
 [![Checks](https://github.com/mrdulasolutions/bloodlink/actions/workflows/checks.yml/badge.svg)](https://github.com/mrdulasolutions/bloodlink/actions/workflows/checks.yml)
 [Quickstart](#quickstart) · [Connect an agent](#connect-an-agent) · [SDK](https://github.com/mrdulasolutions/bloodlink-sdk) · [Registry](https://github.com/mrdulasolutions/bloodlink-registry) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md)
 
-**0.3 preview · Linux x86-64** · The compiler, a device account and physical hardware are all optional for the packaged demo.
+**0.4 preview · Linux x86-64** · The compiler, a device account and physical hardware are all optional for the packaged demo.
 
 ## Try the idea
 
@@ -25,7 +25,7 @@ This example runs locally against synthetic input. Try changing the expected val
 
 ## Quickstart
 
-Download the Linux archive from [GitHub Releases](https://github.com/mrdulasolutions/bloodlink/releases) or the latest successful [Checks run](https://github.com/mrdulasolutions/bloodlink/actions/workflows/checks.yml). Keep the archive beside its SHA256SUMS file.
+On Linux x86-64 with glibc and `libsystemd.so.0`, download the Linux archive from [GitHub Releases](https://github.com/mrdulasolutions/bloodlink/releases) or the latest successful [Checks run](https://github.com/mrdulasolutions/bloodlink/actions/workflows/checks.yml). Keep the archive beside its SHA256SUMS file.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -36,12 +36,15 @@ cd bloodlink-run
 ./bloodlink registry
 ```
 
-Or build from source with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 16+, Git, Make and jq. The initial build fetches locked Blood packages. jq is used by the acceptance tests. No Python or Node runtime is required.
+Or build from source with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 16+, Git and the systemd development library (`libsystemd-dev` on Ubuntu). The initial build fetches locked Blood packages.
 
 ```sh
 git clone https://github.com/mrdulasolutions/bloodlink.git
 cd bloodlink
-make test
+blood check
+blood test
+blood build --opt 1 -o bloodlink
+blood run tests/acceptance.blood
 ./bloodlink demo
 ```
 
@@ -49,7 +52,7 @@ Run from the checkout or extracted directory. The binary uses the adjacent catal
 
 ## Build a new adapter in one checkout
 
-The following is the same path covered by [CI](tests/acceptance.sh). Pick an unused ID when repeating the exercise.
+The following is the same path covered by [CI](tests/acceptance.blood). Pick an unused ID when repeating the exercise.
 
 ```sh
 ./bloodlink sdk scaffold field-probe
@@ -73,12 +76,12 @@ The result is `Shelf 02`. Both adapters were added after compilation.
 
 ## Connect an agent
 
-Use `realpath bloodlink-mcp` and put the resulting absolute path in a stdio MCP client. A [project configuration](.mcp.json) is included for clients launched in this directory.
+Launch `./bloodlink mcp` from the directory containing the catalog. Configure the working directory in your client if it starts elsewhere. The [project configuration](.mcp.json) assumes the project root.
 
 ```json
 {
   "mcpServers": {
-    "bloodlink": { "command": "/absolute/path/to/bloodlink-mcp" }
+    "bloodlink": { "command": "/absolute/path/to/bloodlink", "args": ["mcp"], "cwd": "/absolute/path/to" }
   }
 }
 ```
@@ -108,13 +111,13 @@ target='usb:1234:abcd:1-2'  # replace with your selector
 ./bloodlink revoke
 ```
 
-A grant covers one selector in this workspace for one hour. The Bluetooth path needs Linux BlueZ, bluetoothctl, busctl and sleep. The USB path reads kernel descriptors without opening raw endpoints.
+A grant covers one selector in this workspace for one hour. The Bluetooth path needs Linux BlueZ and the system D-Bus. The USB path reads kernel descriptors without opening raw endpoints.
 
 | Path | Available now | Evidence and limits |
 |---|---|---|
 | [Virtual operations](examples/temperature) | Decimal scaling, text prefixes and constants | Offline fixtures and CLI/MCP tests |
 | [Linux USB](docs/usb.md) | Enumerate descriptors, generate a model draft, expose selected fields | Host inventory and synthetic permission tests. No raw commands |
-| [Bluetooth LE reference driver](docs/mentra.md) | Mentra Live service discovery, battery, voltage, readiness and charging | Direct hardware test on Linux. No camera, audio or settings operations |
+| [Bluetooth LE reference driver](docs/mentra.md) | Mentra Live service discovery, battery, voltage, readiness and charging | Linux BlueZ via sd-bus. No camera, audio or settings operations |
 | Serial and network | SDK transport labels | No live transport implementations yet |
 
 The goal is to make new hardware reusable across agents. Today, new actions can use the [reviewed operations](REGISTRY.md#operation-bindings). A proprietary protocol outside that set still requires a transport implementation and review.
@@ -140,6 +143,6 @@ flowchart LR
 | [BloodLink SDK](https://github.com/mrdulasolutions/bloodlink-sdk) | Drafts, fixture tests, research notes, agent skill and schemas |
 | [BloodLink Registry](https://github.com/mrdulasolutions/bloodlink-registry) | Reviewable definitions, validation, catalog indexing and distribution |
 
-Use `./bloodlink search` offline. Run `./bloodlink update` to refresh the [pinned catalog](https://github.com/mrdulasolutions/bloodlink-registry/tree/59d51635439026e406001a4731ef0e8bca894c19/catalog). Local drafts stay private. `./bloodlink publish FILE` previews the public manifest. Only `--submit` starts the GitHub contribution process.
+Use `./bloodlink search` offline. Run `./bloodlink update` to refresh the [pinned catalog](https://github.com/mrdulasolutions/bloodlink-registry/tree/59d51635439026e406001a4731ef0e8bca894c19/catalog). Local drafts stay private. `./bloodlink publish FILE` previews the public manifest. Only `--submit` starts the GitHub contribution process. Review the [preview security guidance](SECURITY.md#network-access-in-the-preview) before supplying a token.
 
 [Command reference](docs/commands.md) · [Agent workflow](WORKFLOW.md) · [Contribution guide](CONTRIBUTING.md) · [Security](SECURITY.md)
