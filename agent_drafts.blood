@@ -1,0 +1,95 @@
+namespace bloodlink
+
+// Bind MCP evidence operations to a new, tested proposal. Owner-created
+// scaffolds, edited drafts, installed adapters and arbitrary paths stay out.
+fn agent_draft_pin(manifest: str, fixtures: str) -> str {
+    "${registry_digest(manifest)}${registry_digest(fixtures)}"
+}
+
+fn agent_draft(req: Request) -> str needs { std.sys.Fs } {
+    let id = req.target
+    let key = req.capability
+    if !valid_adapter_id(id) || bundled_adapter(id) { return "Error: invalid draft ID" }
+    let path = ".local/sdk/$id"
+    if !sdk_dir(".local",false) || !sdk_dir(".local/sdk",false) || !sdk_dir(path,false) ||
+        (std.sys.Fs.exists(".local/registry/$id.json") ?? true) {
+        return "Error: expected an uninstalled agent draft"
+    }
+    let raw = sdk_read("$path/manifest.json",16384)
+    let cases = sdk_read("$path/fixtures.json",65536)
+    if sdk_read("$path/agent.pin",128) != agent_draft_pin(raw,cases) {
+        return "Error: missing or changed agent draft. Preserve edits and submit under a fresh ID."
+    }
+    if req.action == "draft_test" && key.is_empty() && req.input.is_empty() && req.expected.is_empty() {
+        return sdk(["test",id.clone()])
+    }
+    let .Some(a) = parse_adapter(raw) else { return "Error: invalid draft" }
+    if a.id != id || sdk_find(a,key) == a.actions.len() { return "Error: expected a declared draft capability" }
+    if req.action == "draft_encode" && req.expected.is_empty() {
+        return sdk(["encode",id.clone(),key.clone(),req.input.clone()])
+    }
+    // Never replace existing research or attestations using MCP.
+    let .Some(lock) = std.sys.Fs.try_lock_path("$path/agent.pin") ?? .None else { return "Error: draft busy" }
+    defer lock.release()
+    if req.action == "draft_record" {
+        if std.sys.Fs.exists("$path/$key.source.json") ?? true { return "Error: source already recorded" }
+        return sdk(["record",id.clone(),key.clone(),req.input.clone(),req.expected.clone()])
+    }
+    if req.action == "draft_attest" && req.expected.is_empty() {
+        if std.sys.Fs.exists("$path/$key.proof.json") ?? true { return "Error: proof already recorded" }
+        return sdk(["attest",id.clone(),key.clone(),req.input.clone()])
+    }
+    "Error: use draft_test, draft_encode, draft_record or draft_attest with the documented fields"
+}
+
+// A host with only MCP can design a manifest without reading files or running code.
+fn adapter_spec() -> str {
+    r#"{
+  "schema": 2,
+  "manifest": {
+    "schema": 2,
+    "id": "example-meter",
+    "version": "1.0.0",
+    "name": "Example meter",
+    "transport": "network",
+    "actions": [
+      {
+        "id": "sample.read",
+        "op": "line.read",
+        "value": ""
+      }
+    ]
+  },
+  "fixtures": [
+    {
+      "action": "sample.read",
+      "input": "123\r\n",
+      "expected": "123"
+    }
+  ],
+  "limits": "Use a fresh lowercase ID, letters, digits or hyphens, starting with a letter. Maximum 63 characters. Up to 64 actions, 16 KiB manifest, 256 fixtures, 64 KiB fixtures. Include independent fixtures for every action.",
+  "operations": {
+    "serial_or_network": {
+      "line.read": "Empty value. Fixture input is a reply terminated with LF or CRLF. Expected is the line without terminator.",
+      "line.request": "Fixed printable ASCII command, 1 to 128 bytes. Runtime appends LF. Fixture input is the reply with LF or CRLF. Expected is the line without terminator.",
+      "line.stream": "1 to 16 lines. Expected is a compact JSON array string.",
+      "binary.read": "1 to 2048 reply bytes in decimal. Fixture input and expected are hex.",
+      "binary.request": "Fixed command in hex, colon, then decimal reply byte count. No terminator. Fixture input and expected are hex.",
+      "bridge.call": "Empty value. Only for a trusted BloodLink JSON bridge. Takes agent input. Fixture input is a JSON line with string value."
+    },
+    "usb": {
+      "usb.field": "One descriptor key from product, interfaces, vendor_id or product_id. Use a synthetic USB descriptor fixture."
+    },
+    "ble": "Use an existing compatible driver. New native BLE protocols require a reviewed driver or a bridge."
+  },
+  "steps": [
+    "Check a primary source for the exact command, units, framing and side effects. Stop if a required operation or transport is unsupported.",
+    "draft: target=fresh ID, input=manifest JSON string, expected=fixtures JSON string. Never include private selectors.",
+    "draft_test: target=ID. For streams use draft_encode with target=ID and capability=action ID. Compare request_hex against the specification.",
+    "draft_record: target=ID, capability=action ID, input=HTTPS source, expected=finding with section and limitations.",
+    "draft_attest: target=ID, capability=action ID, input=offline test summary. Repeat for each action until stage review.",
+    "request_access: target=local selector, input=adapter ID, capability=comma-separated requested IDs. Serial baud is optional in expected. Wait for owner approval, then check connections and capabilities on the approved name. Only invoke authorized actions."
+  ],
+  "live_verified": false
+}"#
+}

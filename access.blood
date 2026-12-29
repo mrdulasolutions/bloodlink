@@ -1,0 +1,208 @@
+namespace bloodlink
+
+// A request holds no authority. Its ID binds the endpoint, exact actions,
+// adapter bytes, draft evidence and time. Only the local CLI can consume it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct AccessRequest {
+    adapter: str
+    endpoint: str
+    only: str
+    baud: str
+    source: str
+    manifest_sha256: str
+    evidence_sha256: str
+    created_ns: i64
+}
+
+struct AccessMaterial {
+    raw: str
+    source: str
+    evidence: str
+}
+
+@derive(std.Json)
+struct DraftEvidence {
+    capability: str
+    source: str
+    finding: str
+    offline_summary: str
+}
+
+priv const ACCESS_ROOT: str = ".local/requests"
+priv const REQUEST_LIFE: i64 = 900_000_000_000
+
+priv fn access_material(id: str) -> Option<AccessMaterial> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    if !valid_adapter_id(id) { return .None }
+    let installed = registered_bytes(id)?
+    if !installed.is_empty() {
+        return .Some(AccessMaterial {raw:move installed,source:"installed",evidence:"null"})
+    }
+    if bundled_adapter(id) || std.sys.Fs.exists(".local/registry/$id.json")? { return .None }
+    let root = ".local/sdk/$id"
+    if std.sys.Fs.exists(root)? {
+        if !sdk_dir(".local",false) || !sdk_dir(".local/sdk",false) || !sdk_dir(root,false) { return .None }
+        let raw = sdk_read("$root/manifest.json",16384)
+        let cases = sdk_read("$root/fixtures.json",65536)
+        let .Some(a) = parse_adapter(raw) else { return .None }
+        if a.id != id || sdk_read("$root/agent.pin",128) != agent_draft_pin(raw,cases) { return .None }
+        let tests = sdk_conform(a,cases)
+        if tests.starts_with("Error:") { return .None }
+        let notes = Vec.new<DraftEvidence>()
+        for op in a.actions {
+            let raw_note = sdk_read("$root/${op.id}.source.json",12288)
+            let raw_proof = sdk_read("$root/${op.id}.proof.json",524288)
+            let .Ok(note) = try std.json.decode<SdkNote>(raw_note) else { return .None }
+            let .Ok(proof) = try std.json.decode<SdkProof>(raw_proof) else { return .None }
+            if proof.note != raw_note || proof.manifest != raw || proof.fixtures != cases ||
+                proof.summary.trim().is_empty() { return .None }
+            notes.push(DraftEvidence {capability:op.id.clone(),source:move note.source,
+                finding:move note.finding,offline_summary:move proof.summary})
+        }
+        let evidence = "{\"tests\":$tests,\"fixtures_sha256\":\"${registry_digest(cases)}\",\"sources\":${std.json.encode(notes)}}"
+        return .Some(AccessMaterial {raw:move raw,source:"draft",evidence:move evidence})
+    }
+    let dir = active_catalog()?
+    if dir.is_empty() { return .None }
+    let raw = registry_text("$dir/$id.json",16384)?
+    if raw.is_empty() { return .None }
+    .Some(AccessMaterial {raw:move raw,source:"catalog",evidence:"null"})
+}
+
+priv fn requested_actions(p: AccessRequest, raw: str) -> Option<Adapter> {
+    let .Some(a) = parse_adapter(raw) else { return .None }
+    if a.id != p.adapter || p.only.is_empty() || p.only.len()>4095 { return .None }
+    let keys = Vec.new<str>()
+    for key in p.only.split(",") {
+        if !registry_identifier(key,true) { return .None }
+        keys.push(key.clone())
+    }
+    if !restrict_actions(mut a,keys) { return .None }
+    let baud = if a.transport=="serial" {
+        if p.baud.is_empty() { 9600u64 } else {
+            if !registry_decimal(p.baud,6) { return .None }
+            std.num.parse_u64(p.baud) ?? 0
+        }
+    } else {
+        if !p.baud.is_empty() { return .None }
+        0u64
+    }
+    if !endpoint_matches(a,p.endpoint,baud) { return .None }
+    .Some(move a)
+}
+
+priv fn request_fresh(p: AccessRequest, now: i64) -> bool {
+    p.created_ns >= 0 && p.created_ns <= now && now - p.created_ns < REQUEST_LIFE
+}
+
+priv fn pending(id: str) -> Option<AccessRequest> needs { std.sys.Fs } {
+    if !usb_hex(id,64) { return .None }
+    let raw = sdk_read("$ACCESS_ROOT/$id.json",8192)
+    if raw.is_empty() || registry_digest(raw) != id { return .None }
+    let .Ok(p) = try std.json.decode<AccessRequest>(raw) else { return .None }
+    .Some(move p)
+}
+
+// Bound the private queue and remove only expired, intact request files.
+priv fn room_for_request(now: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = 0u64
+    for item in std.sys.Fs.list(ACCESS_ROOT)? {
+        if !item.name.ends_with(".json") || item.name.len()!=69 { continue }
+        let id = item.name[0..64]
+        if pending(id) is .Some(p) {
+            if !request_fresh(p,now) { std.sys.Fs.remove("$ACCESS_ROOT/${item.name}")?; continue }
+        }
+        count += 1
+    }
+    count < 64
+}
+
+fn request_access(req: Request) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if req.target.is_empty() || req.target.len()>256 || !valid_adapter_id(req.input) ||
+        req.capability.is_empty() || req.capability.len()>4095 || req.expected.len()>6 {
+        return "Error: supply a selector in target, adapter ID in input and explicit capabilities"
+    }
+    let .Some(m) = access_material(req.input)? else {
+        return "Error: missing or unready adapter. Use workflow, complete offline tests, record and attest every action."
+    }
+    let now = std.sys.Clock.wall().ns
+    let p = AccessRequest {adapter:req.input.clone(),endpoint:req.target.clone(),
+        only:req.capability.clone(),baud:req.expected.clone(),source:m.source.clone(),
+        manifest_sha256:registry_digest(m.raw),evidence_sha256:registry_digest(m.evidence),created_ns:now}
+    if requested_actions(p,m.raw).is_none() { return "Error: invalid capability selection, endpoint or serial rate" }
+    if !sdk_dir(".local",true) || !sdk_dir(ACCESS_ROOT,true) { return "Error: cannot prepare request directory" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    if !room_for_request(now)? { return "Error: request queue is full" }
+    let raw = std.json.encode(p)
+    let id = registry_digest(raw)
+    std.sys.Fs.write_atomic("$ACCESS_ROOT/$id.json",raw)?
+    "{\"stage\":\"pending\",\"request_id\":\"$id\",\"adapter\":\"${p.adapter}\",\"only\":\"${p.only}\",\"source\":\"${p.source}\",\"expires_in_seconds\":900,\"live_verified\":false,\"next\":\"Ask the owner to run ./bloodlink review $id locally. Wait for approval. Check connections and capabilities before invoking the approved @name.\"}"
+}
+
+// A bridge can vary its payload on each call. Show the exact frame only when
+// it is fixed, and distinguish a passive read from an agent-supplied message.
+@derive(std.Json)
+struct WirePreview {
+    capability: str
+    mode: str
+    request_hex: str
+}
+
+priv fn wire_previews(selected: Adapter) -> Vec<WirePreview> {
+    let previews = Vec.new<WirePreview>()
+    for op in selected.actions {
+        if !stream_operation(op.op) { continue }
+        if op.op=="bridge.call" {
+            previews.push(WirePreview {capability:op.id.clone(),mode:"agent_input",request_hex:""})
+        } else if protocol_frame(op,"") is .Some(bytes) {
+            let mode = if bytes.len()==0 { "passive" } else { "fixed" }
+            previews.push(WirePreview {capability:op.id.clone(),mode,request_hex:std.enc.hex_str(bytes.view_of())})
+        }
+    }
+    previews
+}
+
+fn owner_request(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let cmd = args[0]
+    if (cmd=="allow" && (args.len()!=3 || !valid_adapter_id(args[2]))) ||
+        (cmd!="allow" && args.len()!=2) { return "Error: review ID | allow ID NAME | deny ID" }
+    if !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: no pending requests" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    let id = args[1]
+    let .Some(p) = pending(id) else { return "Error: missing, changed or consumed request" }
+    let path = "$ACCESS_ROOT/$id.json"
+    if cmd=="deny" {
+        std.sys.Fs.remove(path)?
+        return "{\"denied\":\"$id\"}"
+    }
+    if !request_fresh(p,std.sys.Clock.wall().ns) { return "Error: expired access request" }
+    let .Some(m) = access_material(p.adapter)? else { return "Error: adapter or evidence unavailable" }
+    if m.source!=p.source || registry_digest(m.raw)!=p.manifest_sha256 || registry_digest(m.evidence)!=p.evidence_sha256 {
+        return "Error: adapter or evidence changed. Request a fresh review."
+    }
+    let .Some(selected) = requested_actions(p,m.raw) else { return "Error: invalid request" }
+    if cmd=="review" {
+        let details = "{\"request_id\":\"$id\",\"request\":${std.json.encode(p)},\"grant_seconds\":3600,\"requested_actions\":${std.json.encode(selected.actions)},\"stream_requests\":${std.json.encode(wire_previews(selected))},\"full_manifest\":${m.raw},\"offline_evidence\":${m.evidence},\"live_verified\":false,\"decision\":\"Check the physical endpoint, effects and source claims independently. Only the selected actions will be granted. Use allow $id NAME or deny $id.\"}"
+        return std.json.format_pretty(details) ?? details.clone()
+    }
+    if cmd!="allow" { return "Error: unsupported owner action" }
+    let name = args[2]
+    if resolve_connection("@$name")?.is_some() { return "Error: choose an unused connection name" }
+    // Consume exactly once before any install or grant. A failed attempt cannot
+    // be replayed. Installing a definition alone never opens its endpoint.
+    std.sys.Fs.remove(path)?
+    if m.source!="installed" {
+        let installed = install_definition(m.raw,p.manifest_sha256)?
+        if installed.starts_with("Error:") { return move installed }
+    }
+    let grant: Vec<str> = ["connect",name.clone(),p.adapter.clone(),p.endpoint.clone()]
+    if !p.baud.is_empty() { grant.push(p.baud.clone()) }
+    grant.push("--only")
+    grant.push(p.only.clone())
+    let reply = connect_pinned(grant,p.manifest_sha256)?
+    if reply.starts_with("Error:") { return move reply }
+    "{\"stage\":\"approved\",\"target\":\"@$name\",\"adapter\":\"${p.adapter}\",\"only\":\"${p.only}\",\"live_verified\":false}"
+}

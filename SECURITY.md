@@ -14,6 +14,12 @@ Use [GitHub private vulnerability reporting](https://github.com/mrdulasolutions/
 - The device workflow keeps named grants, saved profiles, research and local activity in `.local/`. Activity records the connection name, operation, adapter, evidence type and time. Full profiles from `verify` and `loop` may contain sensitive device values. Revocation prevents further authorized reads through the runtime, while saved data remains on disk. An agent may forward tool results to its provider.
 - Review public manifest fields, author identity and PR text before submission. Report which capabilities are documented, tested offline and verified on hardware separately.
 
+## Agent requests
+
+A development MCP client can propose fresh drafts, append evidence to those drafts and queue requests. It cannot call `review`, `allow`, `deny` or `connect`. The local owner controls these actions. Keep the workspace private and give the proposing agent only the MCP interface if the owner boundary matters. A client with shell access under the same account can run owner commands.
+
+The request ID binds the adapter digest, private endpoint, capability list, baud, evidence and creation time. The queue holds up to 64 pending files. Requests expire after 15 minutes and expired entries are removed as new requests arrive. Source links and summaries are supplied by the agent. Test evidence establishes fixture behavior only. Check the full definition because the owner may install it while restricting a particular connection to fewer capabilities. A failed connection can leave a reviewed definition installed. Revoke active connections separately.
+
 ## Device connections
 
 Review each manifest and the receiving device before granting access. Fixed requests can change state. A bridge receives agent-controlled input and must validate it independently. Never pass it to a shell. Serial and TCP selectors identify endpoints that can be reused by a different device. Revoke grants before changing hardware. Reading from a serial port may change control signals on open.

@@ -5,10 +5,18 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 | CLI and MCP action | Purpose |
 |---|---|
 | `add "PUBLIC MODEL" [SELECTOR]` | Search GitHub using the public model and match approved connections or local devices. For MCP, set `target` to the public model and put the optional selector in `input` |
+| `add_offline "PUBLIC MODEL" [SELECTOR]` | Match local devices and prepare queries without contacting GitHub. Uses the same fields as `add` |
 | `research "PUBLIC MODEL"` | Search GitHub without scanning hardware and return web searches for the agent |
 | `discover [SELECTOR]` | Find local endpoints and candidate adapters without online research |
 | `onboard SELECTOR [ID]` | Inspect the selected endpoint and optionally prepare an offline draft using the ID in `capability` |
 | `draft ID MANIFEST_JSON FIXTURES_JSON` | Test and store a new local draft. Send `target`, `input` and `expected` over MCP |
+| `catalog_review ID` | Read one catalog candidate and its digest without installing it |
+| `adapter_spec` | Get the manifest and fixture format, supported operations and steps for development MCP clients |
+| `draft_test ID` | Rerun all fixtures on an unchanged agent draft |
+| `draft_encode ID ACTION [INPUT]` | Preview the stream request in hex |
+| `draft_record ID ACTION HTTPS_URL FINDING` | Record a source using `target`, `capability`, `input` and `expected` |
+| `draft_attest ID ACTION SUMMARY` | Rerun fixtures and save the offline summary supplied in `input` |
+| `request_access SELECTOR ADAPTER IDS [BAUD]` | Create a [pending owner request](onboarding.md#hand-off-to-the-owner). MCP uses `target`, `input`, `capability` (comma-separated IDs) and optional `expected` (baud) |
 | `connections` | List approved names, actions and expiry times without probing endpoints |
 | `demo` | Verify the synthetic temperature example |
 | `devices` | List serial ports, supported BLE advertisements and adapters. Linux also enumerates USB |
@@ -30,6 +38,9 @@ Grant hardware operations with `connect` first. The client passes a name such as
 
 | Command | Effect |
 |---|---|
+| `review REQUEST_ID` | Inspect the endpoint, scope, full definition and offline evidence locally |
+| `allow REQUEST_ID NAME` | Consume a pending request, install the reviewed definition if required and grant only the requested actions |
+| `deny REQUEST_ID` | Discard a request without installing or granting |
 | `connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]` | Grant selected capabilities on one endpoint for one hour |
 | `revoke @NAME`, `revoke` | End one connection or all grants |
 | `activity [@NAME]` | Show up to 100 recent successful operations with names and times. Payloads and addresses are omitted |

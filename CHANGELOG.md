@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Complete adapter development through MCP with local matching, catalog review, fixture replay, command previews, source records and offline evidence.
+- Add single-use owner requests for a specific endpoint, adapter and capability list. Only local commands can approve or reject access.
+- Exercise a new oscilloscope adapter end to end against an independent TCP simulator.
+
 ## 0.5.0 preview
 
 Connect owner-selected adapters and endpoints by name. Limit operations per grant and connections per MCP client. Serial, TCP and bridge calls run in Blood on macOS and Linux.

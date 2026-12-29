@@ -33,6 +33,7 @@ flowchart TD
 | [Connections](../connections.blood) | Bind local endpoints to a manifest digest, selected capabilities and a one-hour expiry |
 | [Streams](../stream.blood) and [sessions](../protocol.blood) | Exchange bounded frames over a serial port or TCP socket |
 | [Discovery](../discovery.blood) and [chat](../chat.blood) | Match public models, local endpoints and installed adapters |
+| [Draft operations](../agent_drafts.blood) and [owner review](../access.blood) | Scope evidence to agent-created drafts and bind single-use requests to exact definitions and selected actions |
 | [Desktop](../desktop/main.blood) and [activity](../activity.blood) | Manage grants and view local operation metadata |
 | [Registry](../registry.blood) | Validate schema 2 records, verify snapshots and load definitions by ID |
 | [SDK](../sdk.blood) | Run pure operations and fixture tests, retain research, invalidate stale attestations |

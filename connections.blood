@@ -34,7 +34,8 @@ fn endpoint_matches(adapter: Adapter, endpoint: str, baud: u64) -> bool {
         if adapter.transport == "network" {
             if tcp_address(endpoint).is_none() { return false }
         } else if adapter.transport == "usb" {
-            if !endpoint.starts_with("usb:") { return false }
+            let parts = endpoint.split(":")
+            if parts.len()!=4 || parts[0]!="usb" || !usb_hex(parts[1],4) || !usb_hex(parts[2],4) || !usb_port(parts[3]) { return false }
         } else if adapter.transport == "ble" {
             if std.os.target() is .MacOs { if !mac_selector(endpoint) { return false } }
             else if !(std.os.target() is .Linux) || !ble_valid(endpoint) { return false }
@@ -61,6 +62,10 @@ fn restrict_actions(mut adapter: Adapter, only: Vec<str>) -> bool {
 }
 
 fn connect_device(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    connect_pinned(args,"")?
+}
+
+fn connect_pinned(args: Vec<str>, pin: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let restricted = args.len() >= 6 && args[args.len()-2] == "--only"
     let count = if restricted { args.len()-2 } else { args.len() }
     if count < 4 || count > 5 || !valid_adapter_id(args[1]) {
@@ -68,6 +73,7 @@ fn connect_device(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fai
     }
     let target = "@${args[1]}"
     let raw = registered_bytes(args[2])?
+    if !pin.is_empty() && registry_digest(raw) != pin { return "Error: reviewed adapter changed" }
     let .Some(a) = parse_adapter(raw) else { return "Error: install and review the adapter first" }
     if a.id != args[2] { return "Error: adapter ID mismatch" }
     let endpoint = args[3]

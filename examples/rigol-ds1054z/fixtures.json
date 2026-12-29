@@ -1,0 +1,1 @@
+[{"action":"ch1.scale.read","input":"1.000000e+00\n","expected":"1.000000e+00"},{"action":"ch1.scale.read","input":"2.000000e-01\r\n","expected":"2.000000e-01"}]

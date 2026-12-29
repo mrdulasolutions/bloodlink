@@ -71,7 +71,7 @@ fn add_from_report(plan: PublicResearch, move report: Discovery, selected: bool)
     } else if state == "choose" {
         "Ask which device to use. Repeat add with the selected local endpoint in input. Never put a selector into a search."
     } else {
-        "Research first. Call onboard with the selected target. Compare candidate actions to the sources. If none fits, use draft with an independently tested manifest and fixtures or develop a Blood driver. Ask the owner to review, install and grant only requested actions. Recheck connections before verify or invoke."
+        "Research first. Call onboard with the selected target. Compare candidate actions to the sources. If none fits, use adapter_spec then draft, draft_test, draft_encode, draft_record and draft_attest. For a compatible driver call request_access with the selected target, adapter ID in input and only requested capability IDs in capability. Wait for local owner approval. Check connections and capabilities before invoking."
     }
     "{\"stage\":\"$state\",\"research\":${std.json.encode(plan)},\"local_matches\":${std.json.encode(matches)},\"catalog_valid\":${report.catalog_valid},\"bluetooth_error\":${std.json.encode(report.bluetooth_error)},\"next\":${std.json.encode(next)},\"live_verified\":false}"
 }
@@ -82,10 +82,10 @@ fn chat_device(req: Request) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys
     if model.is_empty() { return research_brief(req.target) }
     if !req.capability.is_empty() || !req.expected.is_empty() ||
        (req.action == "research" && !req.input.is_empty()) {
-        return "Error: specify a public model in target. Only add accepts an optional local selector in input."
+        return "Error: specify a public model in target. Only add or add_offline accepts an optional local selector in input."
     }
     let plan = public_plan(model)
-    lookup_repositories(mut plan)
+    if req.action!="add_offline" { lookup_repositories(mut plan) }
     if req.action == "research" { return std.json.encode(plan) }
     if req.input.is_empty() {
         let approved = approved_products(model)?

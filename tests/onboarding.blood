@@ -1,0 +1,251 @@
+// Exercise a fresh device through the compiled CLI and the public MCP tool.
+// The manual URL is recorded as evidence only. All traffic stays on loopback.
+namespace onboardingcheck
+
+struct Harness {
+    executable: str
+    dir: str
+    listener: std.os.Fd
+}
+
+struct Mismatch { check: str }
+
+fn expect(ok: bool, check: str) fails { Mismatch } {
+    if !ok { fail Mismatch { check: check.clone() } }
+}
+
+fn command(h: Harness, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(h.executable)
+    cmd.cwd = h.dir.clone()
+    cmd.env = .Some(["PATH=/nonexistent","HOME=${h.dir}"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000
+    cmd
+}
+
+fn cli(h: Harness, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
+    let out = std.sys.Process.run_status(command(h,args))?
+    expect(out.status == .Code { code: 0 },"CLI ${args[0]} failed: ${out.stderr}")?
+    out.stdout.trim()
+}
+
+// No adapter code, manifest or fixture is used by the simulated instrument.
+// It answers only the exact scale query and gives a value absent from the draft.
+fn instrument(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < until {
+        let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let data = std.bytes.Bytes.new()
+        let query = ":CHANnel1:SCALe?\n"
+        while data.len() < query.len() && std.sys.Clock.now() < until {
+            let n = std.sys.Net.recv_upto(peer,mut data,1024) ?? 0
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        if !data.view_of().eq(query) { return false }
+        return (try std.sys.Net.send(peer,"2.500000e-01\n")).is_ok()
+    }
+    false
+}
+
+fn expect_idle(h: Harness) needs { std.sys.Net } fails { Mismatch } {
+    if (try std.sys.Net.accept_nonblocking(h.listener)) is .Ok(peer) {
+        std.sys.Net.close_quiet(move peer)
+        fail Mismatch { check:"unexpected TCP connection to the instrument" }
+    }
+}
+
+@derive(std.Json)
+struct Call {
+    action: str
+    @std.Json(omit_empty:true) target: str = ""
+    @std.Json(omit_empty:true) capability: str = ""
+    @std.Json(omit_empty:true) input: str = ""
+    @std.Json(omit_empty:true) expected: str = ""
+}
+
+@derive(Copy)
+enum Server { Developer, Scoped }
+
+// Start a new MCP process for each round trip to exercise persisted state.
+fn mcp(h: Harness, server: Server, call: Call, denied: bool) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    let args: Vec<str> = if server is .Scoped { ["mcp","@scope"] } else { ["mcp"] }
+    let messages = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"onboarding","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodlink","arguments":CALL}}
+"#.replace("CALL",std.json.encode(call))
+    let child = std.sys.spawn_io(command(h,args),std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    if (try child.write_all(messages)).is_err() {
+        child.abort()
+        fail Mismatch { check:"could not send MCP request" }
+    }
+    if call.action == "invoke" && !denied && !instrument(h.listener) {
+        child.abort()
+        fail Mismatch { check:"expected the exact channel 1 scale query on loopback" }
+    }
+    let out = child.close()?
+    expect(out.status == .Code { code: 0 },"MCP ${call.action} failed: ${out.stderr}")?
+    let lines = out.stdout.lines()
+    expect(lines.len() == 2,"expected initialize and tool result for ${call.action}")?
+    let reply = std.json.Cursor.new(lines[1])
+    expect(reply.field("id")?.as_u64()? == 2,"wrong MCP reply ID")?
+    let result = reply.field("result")?
+    let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+    expect(result.bool_or("isError",false)? == denied,"unexpected MCP ${call.action} result: $text")?
+    expect_idle(h)?
+    text.clone()
+}
+
+fn no_access(h: Harness) needs { std.sys.Process, std.sys.Net } fails { std.sys.IoError, Mismatch } {
+    expect(cli(h,["connections"])? == "[]","grant created before owner approval")?
+    expect(!cli(h,["registry","list"])?.contains("rigol-ds1054z"),"draft installed before owner approval")?
+    expect_idle(h)?
+}
+
+fn develop(h: Harness, endpoint: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    let report = mcp(h,.Developer,Call { action:"add_offline",target:"Rigol DS1054Z",input:endpoint.clone() },false)?
+    let add = std.json.Cursor.new(report)
+    expect(add.field("stage")?.as_str()? == "review" && !add.field("live_verified")?.as_bool()? &&
+           add.field("local_matches")?.index(0)?.field("target")?.as_str()? == endpoint,"offline product selection")?
+    let research = add.field("research")?
+    let queries = research.field("queries")?.decode<Vec<str>>()?
+    expect(!queries.is_empty() && research.field("model")?.as_str()? == "rigol ds1054z","public product research")?
+    for query in queries {
+        expect(query.contains("rigol ds1054z") && !query.contains("127.0.0.1"),"research must use only the public model")?
+    }
+
+    let onboard = mcp(h,.Developer,Call { action:"onboard",target:endpoint.clone() },false)?
+    let info = std.json.Cursor.new(onboard)
+    expect(info.field("catalog_valid")?.as_bool()? && !info.field("live_verified")?.as_bool()? &&
+           info.field("next")?.field("stage")?.as_str()? == "research","review transport candidates")?
+    let candidates = info.field("candidates")?
+    let generic = false
+    while candidates.next_elem()? is .Some(candidate) {
+        let caps = candidate.field("capabilities")?.decode<Vec<str>>()?
+        expect(!caps.contains("ch1.scale.read"),"channel scale should be absent from the starting catalog")?
+        if candidate.field("id")?.as_str()? == "tcp-instrument" && caps.contains("identity.read") { generic = true }
+    }
+    expect(generic,"expected the generic TCP identification adapter")?
+    let candidate = mcp(h,.Developer,Call {action:"catalog_review",target:"tcp-instrument"},false)?
+    expect(candidate.contains("*IDN?") && !candidate.contains("SCALe?"),"review the actual generic command")?
+
+    let spec = mcp(h,.Developer,Call { action:"adapter_spec" },false)?
+    let schema = std.json.Cursor.new(spec)
+    expect(schema.field("schema")?.as_u64()? == 2 &&
+           schema.field("operations")?.field("serial_or_network")?.field("line.request")?.as_str()?.contains("LF"),
+           "MCP contract for a fixed line query")?
+
+    let manifest = std.sys.Fs.read_text("examples/rigol-ds1054z/manifest.json") ?? ""
+    let fixtures = std.sys.Fs.read_text("examples/rigol-ds1054z/fixtures.json") ?? ""
+    expect(!manifest.is_empty() && !fixtures.is_empty(),"missing Rigol example")?
+    let draft = mcp(h,.Developer,Call { action:"draft",target:"rigol-ds1054z",input:manifest,expected:fixtures },false)?
+    let checked = std.json.Cursor.new(draft).field("fixtures")?
+    expect(checked.field("passed")?.as_bool()? && checked.field("mode")?.as_str()? == "offline","test draft offline")?
+    let rerun = mcp(h,.Developer,Call { action:"draft_test",target:"rigol-ds1054z" },false)?
+    let tested = std.json.Cursor.new(rerun)
+    expect(tested.field("passed")?.as_bool()? && tested.field("mode")?.as_str()? == "offline" &&
+           tested.field("fixtures")?.as_u64()? == 2,"rerun saved draft fixture")?
+    let encoded = mcp(h,.Developer,Call { action:"draft_encode",target:"rigol-ds1054z",capability:"ch1.scale.read" },false)?
+    expect(std.json.Cursor.new(encoded).field("request_hex")?.as_str()? == "3a4348414e6e656c313a5343414c653f0a",
+           "preview exact command and LF terminator")?
+    let access = Call { action:"request_access",target:endpoint.clone(),input:"rigol-ds1054z",capability:"ch1.scale.read" }
+    expect(mcp(h,.Developer,access,true)?.contains("unready"),"unattested draft cannot request access")?
+    let note = mcp(h,.Developer,Call {
+        action:"draft_record",target:"rigol-ds1054z",capability:"ch1.scale.read",
+        input:"https://www.rigol.com/dam/global/downloads/brochures/en/program-guide/oscilloscopes/DS1000Z_ProgrammingGuide_EN.pdf#page=30",
+        expected:"DS1000Z Programming Guide 2-14 to 2-15. Query channel 1 vertical scale with :CHANnel1:SCALe? and read a numeric reply."
+    },false)?
+    expect(std.json.Cursor.new(note).field("stage")?.as_str()? == "attest","record the manual reference")?
+    let proof = mcp(h,.Developer,Call {
+        action:"draft_attest",target:"rigol-ds1054z",capability:"ch1.scale.read",
+        input:"Two offline fixtures passed including the manual response 1.000000e+00. No hardware was queried."
+    },false)?
+    expect(std.json.Cursor.new(proof).field("stage")?.as_str()? == "review","attest the fixture")?
+    let request = mcp(h,.Developer,access,false)?
+    let pending = std.json.Cursor.new(request)
+    let id = pending.field("request_id")?.as_str()?
+    expect(!id.is_empty() && pending.field("stage")?.as_str()? == "pending" &&
+           !pending.field("live_verified")?.as_bool()?,"pending owner approval")?
+    no_access(h)?
+    id.clone()
+}
+
+fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    std.sys.Fs.make_dir_all("${h.dir}/catalog")?
+    for file in std.sys.Fs.list("catalog")? {
+        let path = "catalog/${file.name}"
+        std.sys.Fs.write("${h.dir}/$path",std.sys.Fs.read(path)?)?
+    }
+    let endpoint = "tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
+    let id = develop(h,endpoint)?
+    let review = cli(h,["review",id.clone()])?
+    let details = std.json.Cursor.new(review)
+    let proposal = details.field("request")?
+    expect(details.field("request_id")?.as_str()? == id && proposal.field("adapter")?.as_str()? == "rigol-ds1054z" &&
+           proposal.field("only")?.as_str()? == "ch1.scale.read" && proposal.field("endpoint")?.as_str()? == endpoint &&
+           details.field("requested_actions")?.index(0)?.field("value")?.as_str()? == ":CHANnel1:SCALe?",
+           "owner review names the draft, endpoint and actual command")?
+    let preview = details.field("stream_requests")?.index(0)?
+    expect(preview.field("mode")?.as_str()? == "fixed" &&
+           preview.field("request_hex")?.as_str()? == "3a4348414e6e656c313a5343414c653f0a","actual LF-terminated bytes for owner review")?
+    let evidence = details.field("offline_evidence")?.field("sources")?.index(0)?
+    expect(evidence.field("source")?.as_str()?.ends_with("DS1000Z_ProgrammingGuide_EN.pdf#page=30") &&
+           evidence.field("offline_summary")?.as_str()?.contains("1.000000e+00"),"review the manual and offline evidence")?
+    let denial = mcp(h,.Developer,Call { action:"allow",target:id.clone(),input:"scope" },true)?
+    expect(denial.contains("local-only"),"MCP must not allow its own request")?
+    no_access(h)?
+    let approved = cli(h,["allow",id.clone(),"scope"])?
+    expect(!std.json.Cursor.new(approved).field("live_verified")?.as_bool()?,"approval alone cannot verify hardware")?
+    expect_idle(h)?
+
+    expect(mcp(h,.Scoped,Call { action:"adapter_spec" },true)?.contains("outside"),"scoped server rejects development")?
+    expect(mcp(h,.Scoped,Call { action:"capabilities",target:"rigol-ds1054z" },true)?.contains("outside"),
+           "scoped server rejects targets outside its grant")?
+    let contract = mcp(h,.Scoped,Call { action:"capabilities",target:"@scope" },false)?
+    let adapter = std.json.Cursor.new(contract)
+    let actions = adapter.field("actions")?
+    let first = actions.index(0)?
+    expect(adapter.field("id")?.as_str()? == "rigol-ds1054z" && first.field("id")?.as_str()? == "ch1.scale.read" &&
+           first.field("op")?.as_str()? == "line.request" && first.field("value")?.as_str()? == ":CHANnel1:SCALe?" &&
+           actions.next_elem()?.is_some() && actions.next_elem()?.is_none(),"only the reviewed action was granted")?
+    let read = Call { action:"invoke",target:"@scope",capability:"ch1.scale.read" }
+    let observed = mcp(h,.Scoped,read,false)?
+    let result = std.json.Cursor.new(observed)
+    expect(result.field("target")?.as_str()? == "@scope" && result.field("adapter")?.as_str()? == "rigol-ds1054z" &&
+           result.field("capability")?.as_str()? == "ch1.scale.read" && result.field("value")?.as_str()? == "2.500000e-01" &&
+           result.field("evidence")?.as_str()? == "transport_reply","independent instrument response")?
+    let _ = cli(h,["revoke","@scope"])?
+    expect(mcp(h,.Scoped,read,true)?.contains("connection missing"),"revoked MCP invoke must fail")?
+    let replay = std.sys.Process.run_status(command(h,["allow",id.clone(),"another"]))?
+    expect(replay.status == .Code { code: 1 } && replay.stderr.contains("consumed"),"request cannot be replayed")?
+    expect(cli(h,["connections"])? == "[]","grant remains after revocation")?
+    expect_idle(h)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("bloodlink-onboarding")?
+        defer work.close_quiet()
+        let executable = std.sys.Fs.resolve("./bloodlink")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        let h = Harness { executable:move executable, dir:work.path(), listener:move listener }
+        defer std.sys.Net.close_quiet(move h.listener)
+        std.sys.Net.set_nonblocking(h.listener,true)?
+        try {
+            exercise(h)?
+        } catch {
+            Mismatch { check } => { std.sys.Stdio.eprintln("Onboarding failed: $check"); return 1 }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("Offline MCP draft, owner approval, scoped SCPI loopback and revocation passed.\n")?
+        0
+    }
+}

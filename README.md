@@ -11,6 +11,12 @@ For setup, use [the development MCP server](.mcp.json) with a trusted agent that
 
 [Connect hardware](#connect-your-hardware) · [Connect an agent](#connect-an-agent) · [Try the simulator](#try-the-simulator) · [Build](#build-from-source) · [Command reference](docs/commands.md)
 
+## Start in chat
+
+Try “Add my Mentra Live and read only the battery.” The [development MCP tool](docs/onboarding.md) finds candidate devices and adapters. For missing capabilities, an agent can research a public protocol, design and test a draft, preview its outbound bytes and request access. See the [oscilloscope example](examples/rigol-ds1054z/README.md).
+
+Review the request locally with `./bloodlink review REQUEST_ID`. If the endpoint and actions are correct, run `./bloodlink allow REQUEST_ID glasses`. Use `./bloodlink deny REQUEST_ID` to decline. The agent can then use a scoped server such as `./bloodlink mcp @glasses`. Only a successful device reply demonstrates live access.
+
 ## Connect your hardware
 
 Run from the extracted app folder or a [built checkout](#build-from-source). Use `./bloodlink devices` for local discovery and `./bloodlink registry` to list installed adapters. Supply a TCP endpoint yourself. BloodLink never scans a network for devices.
@@ -102,6 +108,7 @@ blood build --opt 1 -o bloodlink
 blood build lamp.main --opt 1 -o lamp-simulator
 blood run tests/acceptance.blood
 blood run tests/protocol.blood
+blood run tests/onboarding.blood
 ```
 
 The tests exercise a pseudo-terminal and local TCP sockets. [CI](.github/workflows/checks.yml) targets Linux x86-64 and macOS arm64. Keep the binary, catalog and examples together. For a packaged build, verify the archive with `shasum -a 256 -c SHA256SUMS` before extracting into a new directory. Older 0.4 archives predate named connections.

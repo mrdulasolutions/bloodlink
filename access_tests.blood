@@ -1,0 +1,112 @@
+namespace bloodlink
+
+priv fn probe_request() -> Request {
+    Request { action:"request_access",target:"tcp:127.0.0.1:13001",input:"probe",capability:"sample.read" }
+}
+
+priv fn proposal_id(result: str) -> str fails { std.json.Bad } {
+    let record = std.json.Cursor.new(result)
+    assert record.field("stage")?.as_str()? == "pending"
+    assert !record.field("live_verified")?.as_bool()?
+    assert !result.contains("127.0.0.1")
+    record.field("request_id")?.as_str()?.clone()
+}
+
+test "agent can select one capability on a catalog candidate, but only owner can activate it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle, SerialPort, std.os.Libc, std.sys.Net.Live, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("catalog")?
+        let raw = r#"{"schema":2,"id":"probe","version":"1.0.0","name":"Probe","transport":"network","actions":[{"id":"sample.read","op":"line.request","value":"SAMPLE?"},{"id":"reset","op":"line.request","value":"RESET"}]}"#
+        std.sys.write_text("catalog/probe.json",raw)?
+        let _ = rebuild_index("catalog")?
+        let req = probe_request()
+        for key in ["","unlisted","sample.read,sample.read","reset,"," sample.read"] {
+            req.capability = key.clone()
+            assert request_access(req)?.starts_with("Error:")
+        }
+        let preview = agent_call(Request {action:"catalog_review",target:"probe"},[])
+        assert preview.contains("SAMPLE?") && preview.contains(registry_digest(raw))
+        assert agent_call(Request {action:"catalog_review",target:"../probe"},[]).starts_with("Error:")
+        let id = proposal_id(agent_call(probe_request(),[]))?
+        for action in ["review","allow","deny","connect","install"] {
+            assert agent_call(Request {action:action.clone(),target:id.clone()},[]).contains("local-only")
+        }
+        assert connections()? == "[]" && load_adapter("probe")?.is_none()
+        let preview = owner_request(["review",id.clone()])?
+        let selected = std.json.Cursor.new(preview).field("requested_actions")?.decode<Vec<Operation>>()?
+        assert selected.len()==1 && selected[0].value=="SAMPLE?"
+        assert preview.contains("RESET") && preview.contains("127.0.0.1")
+        assert owner_request(["allow",id.clone(),"bench"])?.contains("@bench")
+        assert !connections()?.contains("reset")
+        let scope: Vec<str> = ["@bench"]
+        for action in ["add_offline","catalog_review","request_access","draft_test","draft_encode","draft_record","draft_attest","adapter_spec"] {
+            assert agent_call(Request {action:action.clone(),target:"@bench"},scope).contains("outside")
+        }
+        assert owner_request(["allow",id.clone(),"again"])?.starts_with("Error:")
+        assert owner_request(["review","../bad"])?.starts_with("Error:")
+    }
+}
+
+test "denied, expired, altered and stale requests never grant access" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let raw = discovery_manifest("probe","network","line.request","VALUE?")
+        let _ = install_definition(raw,"")?
+        let id = proposal_id(request_access(probe_request())?)?
+        assert owner_request(["deny",id.clone()])?.contains("denied")
+        assert owner_request(["allow",id.clone(),"bench"])?.starts_with("Error:")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let stale = proposal_id(request_access(probe_request())?)?
+        std.sys.Clock.Test.advance(std.time.seconds(900))
+        assert owner_request(["allow",stale.clone(),"bench"])?.contains("expired")
+        let edited = proposal_id(request_access(probe_request())?)?
+        let path = ".local/requests/$edited.json"
+        std.sys.write_text(path,std.sys.Fs.read_text(path)?.replace("13001","13002"))?
+        assert owner_request(["allow",edited.clone(),"bench"])?.starts_with("Error:")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let replaced = proposal_id(request_access(probe_request())?)?
+        let other = raw.replace("VALUE?","RESET")
+        std.sys.write_text(".local/registry/probe.json",other)?
+        std.sys.write_text(".local/registry/probe.sha256",registry_digest(other))?
+        assert owner_request(["allow",replaced.clone(),"bench"])?.contains("changed")
+        assert connections()?=="[]"
+    }
+}
+
+test "only unmodified agent drafts accept evidence, and a changed proof invalidates owner review" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let raw = discovery_manifest("probe","network","line.request","VALUE?")
+        let cases = r#"[{"action":"sample.read","input":"42\r\n","expected":"42"}]"#
+        let note = Request {action:"draft_record",target:"probe",capability:"sample.read",input:"https://example.org/doc",expected:"Section 3. One fixed query."}
+        let proof = Request {action:"draft_attest",target:"probe",capability:"sample.read",input:"Offline parser only."}
+        assert !propose_draft("probe",raw,cases).starts_with("Error:")
+        assert request_access(probe_request())?.starts_with("Error:")
+        assert agent_draft(proof).starts_with("Error:")
+        assert agent_draft(note).contains("attest")
+        assert agent_draft(note).starts_with("Error:")
+        assert request_access(probe_request())?.starts_with("Error:")
+        assert agent_draft(proof).contains("review")
+        let id = proposal_id(request_access(probe_request())?)?
+        let review = owner_request(["review",id.clone()])?
+        assert review.contains("example.org/doc") && review.contains("Offline parser only")
+        let file = ".local/sdk/probe/sample.read.proof.json"
+        std.sys.write_text(file,std.sys.Fs.read_text(file)?.replace("Offline parser only.","Changed."))?
+        assert owner_request(["allow",id.clone(),"bench"])?.contains("changed")
+        std.sys.write_text(".local/sdk/probe/fixtures.json",cases.replace("42","43"))?
+        assert agent_draft(Request {action:"draft_test",target:"probe"}).starts_with("Error:")
+        assert request_access(probe_request())?.starts_with("Error:")
+        assert load_adapter("probe")?.is_none() && connections()?=="[]"
+        let _ = sdk(["scaffold","local","--transport","network"])
+        let existing = Request {action:"draft_record",target:"local",capability:"sample.read",input:"https://example.org/doc",expected:"Example"}
+        assert agent_draft(existing).starts_with("Error:")
+        assert !std.sys.Fs.exists(".local/sdk/local/sample.read.source.json")?
+    }
+}
+
+test "offline onboarding retains the public model locally and never performs a GitHub lookup" {
+    provide {std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle, http.Client.Stub(.empty())} {
+        http.ClientStubCtrl.on_get("/search/repositories",429,"")
+        let report = chat_device(Request {action:"add_offline",target:"Probe",input:"tcp:127.0.0.1:9000"})?
+        assert report.contains("use_agent_search") && report.contains("request_access")
+        assert chat_device(Request {action:"research",target:"Probe"})?.contains("limited")
+        assert !std.sys.Fs.exists(".local")?
+    }
+}

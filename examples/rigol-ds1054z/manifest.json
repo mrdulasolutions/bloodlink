@@ -1,0 +1,1 @@
+{"schema":2,"id":"rigol-ds1054z","version":"1.0.0","name":"Rigol DS1054Z","transport":"network","actions":[{"id":"ch1.scale.read","op":"line.request","value":":CHANnel1:SCALe?"}]}

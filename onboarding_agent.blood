@@ -77,7 +77,7 @@ fn onboard(target: str, id: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std
         else { move check }
     }
     let hint = if d.transport == "ble" { "Use only an approved driver or bridge. Do not send exploratory commands." }
-        else { "Use draft with target = a fresh public ID, input = manifest JSON, expected = fixtures JSON. Or provide a draft ID to onboard for an offline template. Keep endpoint details out of both files." }
+        else { "Call adapter_spec for the contract. Use draft with target = a fresh public ID, input = manifest JSON, expected = fixtures JSON. Or provide a draft ID to onboard for an offline template. Keep endpoint details out of both files." }
     "{\"model\":${std.json.encode(d.model)},\"transport\":${std.json.encode(d.transport)},\"catalog_valid\":${report.catalog_valid},\"candidates\":${std.json.encode(d.candidates)},\"research\":${std.json.encode(public_research(d))},\"draft_hint\":${std.json.encode(hint)},\"fixtures\":$fixtures,\"next\":$next,\"live_verified\":false}"
 }
 
@@ -98,7 +98,8 @@ fn propose_draft(id: str, manifest: str, fixtures: str) -> str needs { std.sys.F
        (try std.sys.Fs.create_dir_mode(path,448)).is_err() {
         return "Error: cannot create a private draft directory"
     }
-    if !sdk_write("$path/manifest.json",manifest) || !sdk_write("$path/fixtures.json",fixtures) {
+    if !sdk_write("$path/manifest.json",manifest) || !sdk_write("$path/fixtures.json",fixtures) ||
+        !sdk_write("$path/agent.pin",agent_draft_pin(manifest,fixtures)) {
         return "Error: could not finish writing draft. Inspect the private draft directory before retrying."
     }
     let plan = sdk_plan(a,manifest,fixtures)
