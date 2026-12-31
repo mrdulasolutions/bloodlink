@@ -34,7 +34,7 @@ test "old device grants cannot authorize live access or implicit hardware target
         for op in ["ble.battery","usb.field","binary.request","line.stream","bridge.call"] {
             assert offline_call(Operation {id:"sample.read",op:op.clone(),value:""},"").contains("approved @name")
         }
-        assert connections()?=="[]"
+        assert connections(OWNER)?=="[]"
     }
 }
 

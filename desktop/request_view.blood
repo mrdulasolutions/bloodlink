@@ -1,0 +1,244 @@
+namespace console
+
+fn request_label(item: InboxItem) -> str {
+    if item.kind == "access" { return "Action access" }
+    if item.stage == "changed" { return "Adapter changed" }
+    if item.stage == "pending" { return "Investigation" }
+    if item.stage == "permitted" { return "Awaiting agent" }
+    if item.stage == "approved" { return "Access approved" }
+    if item.stage == "connected" { return "Connection verified" }
+    "Device report"
+}
+
+fn request_header(item: InboxItem, now: i64, mut v: ui.View<Msg>) {
+    let agent = if item.agent.is_empty() { "Unlabeled client" } else { "Agent · ${item.agent}" }
+    let minutes = (item.expires-now+59)/60
+    v.row("header",ui.Box.row(10.0)) { v =>
+        badge(mut v,"kind",request_label(item),if item.stage=="pending" {RED} else {GREEN})
+        caption(mut v,"client",agent)
+        badge(mut v,"expiry","$minutes min left",MUTED)
+    }
+    let name = if item.model.is_empty() { item.adapter.clone() } else { item.model.clone() }
+    v.text_box("name",name,.Fill,.Hug,face(mut v,TEXT,16.0,ui.FACE_SEMIBOLD))
+    mono(mut v,"target","${item.transport}   ·   ${item.endpoint}")
+    if !item.adapter.is_empty() && name != item.adapter { mono(mut v,"adapter","Adapter   ${item.adapter}") }
+}
+
+fn request_list(s: State, mut v: ui.View<Msg>) {
+    if s.inbox.is_empty() {
+        v.col("empty",card(mut v)) { v =>
+            icon(mut v,"tray",MUTED,24.0)
+            heading(mut v,"title","No open requests")
+            caption(mut v,"how","Set up your agent and ask it to connect a device. Approve its investigation here, then choose which actions it can use.")
+            button(mut v,"setup","Agent setup",false,.Go(.Agents))
+        }
+        return
+    }
+    for pending in [true,false] {
+        let heading_shown = false
+        for item in s.inbox {
+            if pending != (item.stage=="pending") { continue }
+            if !heading_shown {
+                if pending { heading(mut v,"pending","Needs your approval") }
+                else { heading(mut v,"open","Open investigations") }
+                heading_shown = true
+            }
+            v.col(item.id,card(mut v)) { v =>
+                request_header(item,s.now,mut v)
+                v.row("links",ui.Box.row(12.0)) { v =>
+                    if item.kind == "access" {
+                        caption(mut v,"scope",std.text.join(item.only.split(","),", "))
+                    } else { caption(mut v,"scope",item.only) }
+                    button(mut v,"open",if pending {"Review"} else {"View report"},pending,.Request(.Open(item.id.clone())))
+                }
+            }
+        }
+    }
+}
+
+fn check_action(mut v: ui.View<Msg>, id: str, chosen: bool) {
+    icon(mut v,if chosen {"checkmark.square.fill"} else {"square"},if chosen {GREEN} else {MUTED},16.0)
+    v.text_box("id",id,.Fill,.Hug,face(mut v,TEXT,13.5,ui.FACE_SEMIBOLD))
+}
+
+fn finding_card(mut v: ui.View<Msg>, f: Finding, d: DeviceReport, pane: RequestPane) {
+    let choice = selectable(f)
+    let tint = if f.status=="verified" {GREEN} else if f.status=="restricted" {RED} else {MUTED}
+    v.col("finding-${f.id}",card(mut v)) { v =>
+        v.row("heading",ui.Box.row(10.0)) { v =>
+            if choice { check_action(mut v,f.id,pane.checked.contains(f.id)) }
+            else { v.text_box("id",f.id,.Fill,.Hug,face(mut v,TEXT,13.5,ui.FACE_SEMIBOLD)) }
+            badge(mut v,"status",f.status,tint)
+            if f.permission!="unavailable" && f.permission!=f.status {
+                let permission = if f.permission=="investigation_only" {"investigation only"} else {f.permission.clone()}
+                badge(mut v,"permission",permission,if permission=="allowed" {GREEN} else {MUTED})
+            }
+        }
+        if choice { v.on_click(.Request(.Choose(f.id.clone()))) }
+        caption(mut v,"detail",f.detail)
+        if !f.evidence.is_empty() { caption(mut v,"evidence",f.evidence) }
+        if !f.source.is_empty() { mono(mut v,"source",f.source) }
+        if f.status=="buildable" || f.status=="investigating" {
+            if d.build_requested == f.id { badge(mut v,"asked","Requested from agent",GREEN) }
+            else {
+                let label = if f.status=="buildable" {"Request build plan"} else {"Request research"}
+                button(mut v,"plan",label,false,.Request(.Build(f.id.clone())))
+            }
+        }
+    }
+}
+
+fn device_report(s: State, d: DeviceReport, mut v: ui.View<Msg>) {
+    if d.stage == "permitted" {
+        v.col("waiting",card(mut v)) { v =>
+            heading(mut v,"heading","Waiting for the agent")
+            caption(mut v,"how","Ask the agent to continue its investigation. This view refreshes when the report arrives. Device actions still require separate approval.")
+        }
+        return
+    }
+    v.col("facts",card(mut v)) { v =>
+        v.row("heading",ui.Box.row(10.0)) { v =>
+            heading(mut v,"heading","What the agent can see")
+            v.space()
+            if d.observed_at>0 { badge(mut v,"time",age(s.now,d.observed_at),MUTED) }
+        }
+        if !d.authorized_targets.is_empty() {
+            mono(mut v,"aliases","Approved connections   ${std.text.join(d.authorized_targets,", ")}")
+        }
+        caption(mut v,"snapshot","These results describe previous checks. Each new action requires a current grant.")
+        if d.visible.is_empty() { caption(mut v,"none","No observations reported yet.") }
+        for i in 0..d.visible.len() { caption(mut v,"fact$i",d.visible[i]) }
+        for i in 0..d.observations.len() {
+            let o = d.observations[i]
+            mono(mut v,"seen$i","${o.capability}   ·   ${o.evidence}   ·   ${age(s.now,o.observed_at)}")
+        }
+    }
+    heading(mut v,"actions","What this adapter can do")
+    let count = 0u64
+    let choices = false
+    for f in d.capabilities {
+        if f.status=="buildable" || f.status=="investigating" || f.status=="unsupported" { continue }
+        if selectable(f) && !choices {
+            choices = true
+            caption(mut v,"tip","Choose actions to review. The agent can only use actions marked allowed.")
+        }
+        finding_card(mut v,f,d,s.pane)
+        count += 1
+    }
+    if count == 0 { caption(mut v,"none","No adapter actions are available yet.") }
+    if choices {
+        if d.transport=="serial" {
+            v.row("speed",ui.Box.row(10.0)) { v =>
+                caption(mut v,"label","Serial baud rate")
+                v.field("baud","9600",s.pane.baud,input_style(mut v),|move t| .Request(.Baud(move t)))
+            }
+        }
+        v.row("review",ui.Box.row(10.0)) { v =>
+            caption(mut v,"tally","${s.pane.checked.len()} selected for review")
+            if !s.pane.checked.is_empty() { button(mut v,"submit","Review permissions",true,.Request(.Review)) }
+        }
+    }
+    let ideas = false
+    for f in d.capabilities {
+        if f.status!="buildable" && f.status!="investigating" { continue }
+        if !ideas {
+            ideas = true
+            heading(mut v,"ideas","What the agent could build")
+            caption(mut v,"limits","Choose one feature for the agent to investigate or plan. Development requests give no live access.")
+        }
+        finding_card(mut v,f,d,s.pane)
+    }
+    for f in d.capabilities { if f.status=="unsupported" { finding_card(mut v,f,d,s.pane) } }
+}
+
+fn action_review(pane: RequestPane, review: AccessReview, mut v: ui.View<Msg>) {
+    let req = review.request
+    v.col("effects",card(mut v)) { v =>
+        heading(mut v,"heading","Choose actions for one hour")
+        caption(mut v,"safety","Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation.")
+        mono(mut v,"adapter","${review.full_manifest.name}   ·   ${review.full_manifest.version}   ·   ${req.source}")
+        if req.source != "installed" { caption(mut v,"install","Approval installs this adapter in your workspace.") }
+        if review.full_manifest.transport=="serial" {
+            mono(mut v,"baud","${if req.baud.is_empty() {"9600"} else {req.baud.clone()}} baud")
+        }
+        for op in review.requested_actions {
+            v.col(op.id,ui.Box.col(6.0)) { v =>
+                v.row("name",ui.Box.row(10.0)) { v =>
+                    check_action(mut v,op.id,pane.checked.contains(op.id))
+                }
+                mono(mut v,"operation",operation(op))
+                for f in review.action_details {
+                    if f.id == op.id { caption(mut v,"effect",f.detail) }
+                }
+                for wire in review.stream_requests {
+                    if wire.capability!=op.id { continue }
+                    if wire.mode=="fixed" {
+                        mono(mut v,"bytes","Sends bytes (hex)   ${wire.request_hex}")
+                    }
+                }
+            }
+            v.on_click(.Request(.Choose(op.id.clone())))
+        }
+    }
+    if review.offline_evidence is .Some(proof) {
+        v.col("evidence",card(mut v)) { v =>
+            heading(mut v,"heading","Draft evidence")
+            let verdict = if proof.tests.passed {"passed"} else {"failed"}
+            caption(mut v,"cases","Offline tests $verdict across ${proof.tests.actions} actions and ${proof.tests.fixtures} fixtures. Verify the source claims before granting live access.")
+            for i in 0..proof.sources.len() {
+                let source = proof.sources[i]
+                mono(mut v,"cap$i",source.capability)
+                caption(mut v,"finding$i",source.finding)
+                caption(mut v,"test$i",source.offline_summary)
+                mono(mut v,"source$i",source.source)
+            }
+            mono(mut v,"manifest","Manifest SHA-256   ${req.manifest_sha256}")
+            mono(mut v,"fixtures","Fixtures SHA-256   ${proof.fixtures_sha256}")
+        }
+    }
+    v.col("decision",card(mut v)) { v =>
+        heading(mut v,"title","Connection name")
+        v.field("name","e.g. glasses",pane.name,input_style(mut v),|move t| .Request(.Name(move t)))
+        let ok = valid_name(pane.name.trim())
+        if !ok && !pane.name.is_empty() { caption(mut v,"format","Start with a lowercase letter. Use up to 63 lowercase letters, digits or hyphens. The name index is reserved.") }
+        if !pane.checked.is_empty() { mono(mut v,"chosen",std.text.join(pane.checked,", ")) }
+        v.row("buttons",ui.Box.row(10.0)) { v =>
+            caption(mut v,"tally","${pane.checked.len()} of ${review.requested_actions.len()} selected")
+            button(mut v,"deny","Deny",false,.Request(.Deny))
+            if ok && !pane.checked.is_empty() { button(mut v,"allow","Allow for one hour",true,.Request(.Allow)) }
+        }
+        caption(mut v,"revoke","You can revoke access from Connections at any time.")
+    }
+}
+
+fn requests(s: State, mut v: ui.View<Msg>) {
+    if s.pane.id.is_empty() { request_list(s,mut v); return }
+    for item in s.inbox {
+        if item.id!=s.pane.id { continue }
+        v.col("device",card(mut v)) { v =>
+            request_header(item,s.now,mut v)
+            if item.kind=="investigation" {
+                caption(mut v,"scope",item.only)
+                if item.stage=="pending" {
+                    caption(mut v,"effect","Allow this agent to run the check once within the next hour. Device actions require separate approval.")
+                    v.row("decision",ui.Box.row(10.0)) { v =>
+                        v.space()
+                        button(mut v,"deny","Decline",false,.Request(.End))
+                        button(mut v,"permit","Allow investigation",true,.Request(.Permit))
+                    }
+                }
+            }
+        }
+        if item.kind=="access" {
+            if s.pane.access is .Some(review) { action_review(s.pane,review,mut v) }
+            else { button(mut v,"deny","Deny access",false,.Request(.Deny)) }
+        } else if item.stage!="pending" {
+            if s.pane.findings is .Some(d) { device_report(s,d,mut v) }
+            v.col("close",card(mut v)) { v =>
+                caption(mut v,"warning","Ending the investigation cancels related pending requests. Existing grants remain active until revoked or expired.")
+                button(mut v,"end","End investigation",false,.Request(.End))
+            }
+        }
+        return
+    }
+}

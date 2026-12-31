@@ -24,19 +24,19 @@ test "discovery prioritizes a canonical USB model, deduplicates installed IDs an
         let _ = rebuild_index("catalog")?
         let _ = install_definition(discovery_manifest("any-label","usb","usb.field","product"),"")?
         let _ = install_definition(discovery_manifest("fake","usb","literal","test"),"")?
-        let report = discovery_report(target)?
+        let report = discovery_as(target,"",OWNER)?
         assert report.catalog_valid && report.devices.len() == 1
         let device = report.devices[0]
         assert device.model_id == "usb-abcd-1001" && device.interfaces.contains("03")
         assert device.candidates.len() == 2
         assert device.candidates[0].id == "usb-abcd-1001" && device.candidates[0].source == "catalog"
         assert device.candidates[1].id == "any-label" && device.candidates[1].source == "installed"
-        let plan = onboard(target,"")?
+        let plan = onboard_as(target,"",OWNER)?
         assert !plan.contains(target) && !plan.contains("PRIVATE_OWNER") && !plan.contains("DO_NOT_SHARE")
         assert plan.contains("VID abcd PID 1001") && plan.contains("\"stage\":\"review\"")
         assert !std.sys.Fs.exists(".local/sdk")?
         std.sys.write_text("catalog/index.json","{}")?
-        let bad = discovery_report(target)?
+        let bad = discovery_as(target,"",OWNER)?
         assert !bad.catalog_valid && bad.devices[0].candidates.len() == 1
     }
 }
@@ -53,14 +53,14 @@ test "serial discovery walks kernel parents, not private port names or endpoint 
         std.sys.write_text("$usb/idProduct","DEAD")?
         std.sys.write_text("$usb/1-4:1.0/bInterfaceClass","ff")?
         std.sys.Fs.symlink("$usb/1-4:1.0/$name","/sys/class/tty/$name/device")?
-        let report = discovery_report("serial:$name")?
+        let report = discovery_as("serial:$name","",OWNER)?
         assert report.devices.len() == 1 && report.devices[0].model_id == "serial-cafe-dead"
         assert report.devices[0].interfaces.contains("ff")
-        let plan = onboard("serial:$name","serial-cafe-dead")?
+        let plan = onboard_as("serial:$name","serial-cafe-dead",OWNER)?
         assert plan.contains("VID cafe PID dead") && plan.contains("\"passed\":true")
         assert !plan.contains("ttyUSB99") && !plan.contains("private-capture")
         assert !std.sys.Fs.read_text(".local/sdk/serial-cafe-dead/manifest.json")?.contains(name)
-        assert onboard("serial:$name","serial-cafe-0000")?.starts_with("Error:")
+        assert onboard_as("serial:$name","serial-cafe-0000",OWNER)?.starts_with("Error:")
     }
 }
 
@@ -80,21 +80,21 @@ test "Bluetooth advertisements are hints, unknown peers never match a model-spec
 test "TCP onboarding creates an offline draft only when named, retests edits and rejects unsafe selectors" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
         let target = "tcp:192.0.2.19:8374"
-        let report = discovery_report(target)?
+        let report = discovery_as(target,"",OWNER)?
         assert report.devices.len() == 1 && report.devices[0].source == "owner" && !report.live_verified
-        let plan = onboard(target,"")?
+        let plan = onboard_as(target,"",OWNER)?
         assert plan.contains("\"needs_public_model\":true") && !plan.contains("192.0.2.19")
-        assert onboard(target,"../device")?.starts_with("Error:")
-        assert onboard("","meter")?.starts_with("Error:")
-        assert discover("tcp:100.0.0.1:0")?.starts_with("Error:")
-        assert discover("serial:../../bad")?.starts_with("Error:")
+        assert onboard_as(target,"../device",OWNER)?.starts_with("Error:")
+        assert onboard_as("","meter",OWNER)?.starts_with("Error:")
+        assert discover_as("tcp:100.0.0.1:0",OWNER)?.starts_with("Error:")
+        assert discover_as("serial:../../bad",OWNER)?.starts_with("Error:")
         assert !std.sys.Fs.exists(".local")?
-        let started = onboard(target,"meter")?
+        let started = onboard_as(target,"meter",OWNER)?
         assert started.contains("\"stage\":\"research\"") && started.contains("\"passed\":true")
         let folder = ".local/sdk/meter"
         assert !std.sys.Fs.read_text("$folder/manifest.json")?.contains("192.0.2.19")
         std.sys.write_text("$folder/fixtures.json","[]")?
-        let next = onboard(target,"meter")?
+        let next = onboard_as(target,"meter",OWNER)?
         assert next.contains("\"stage\":\"test\"") && next.contains("\"passed\":false")
         assert std.sys.Fs.read_text("$folder/fixtures.json")? == "[]"
         assert !std.sys.Fs.exists(".local/connections")? && !std.sys.Fs.exists(".local/registry")?
@@ -110,11 +110,11 @@ test "only active matching profiles provide historical evidence and values stay 
         std.sys.Fs.make_dir_all(".local/profiles")?
         let profile = r#"{"target":"@bench","adapter":"probe","capability":"sample.read","value":"PRIVATE_VALUE","evidence":"transport_reply","observed_at":1}"#
         std.sys.write_text(".local/profiles/${route.profile_key}.json",profile)?
-        let current = discover(target)?
+        let current = discover_as(target,OWNER)?
         assert current.contains("transport_reply") && !current.contains("PRIVATE_VALUE") && !current.contains("@bench")
-        assert !discover("tcp:127.0.0.1:9011")?.contains("transport_reply")
+        assert !discover_as("tcp:127.0.0.1:9011",OWNER)?.contains("transport_reply")
         let _ = revoke_connection("@bench")?
-        assert !discover(target)?.contains("transport_reply")
+        assert !discover_as(target,OWNER)?.contains("transport_reply")
     }
 }
 
@@ -153,12 +153,12 @@ test "CoreBluetooth UUIDs are selector data only, public research contains a fix
 test "a foreign Bluetooth selector returns an actionable failure before scanning or preparing a draft" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, BlueBus, MacBle } {
         let other = if std.os.target() is .MacOs { "AA:BB:CC:DD:EE:FF" } else { "ble:11111111-2222-3333-4444-555555555555" }
-        let report = discovery_report(other)?
+        let report = discovery_as(other,"",OWNER)?
         assert report.devices.is_empty() && report.bluetooth_error.starts_with("Error:")
         assert std.json.encode(report).contains("\"bluetooth_error\"")
-        assert discover(other)? == report.bluetooth_error
-        assert onboard(other,"probe")? == report.bluetooth_error
+        assert discover_as(other,OWNER)? == report.bluetooth_error
+        assert onboard_as(other,"probe",OWNER)? == report.bluetooth_error
         assert !std.sys.Fs.exists(".local")?
-        assert !discover("tcp:192.0.2.2:8020")?.contains("bluetooth_error")
+        assert !discover_as("tcp:192.0.2.2:8020",OWNER)?.contains("bluetooth_error")
     }
 }

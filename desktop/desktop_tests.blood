@@ -9,7 +9,7 @@ fn sample_state() -> State {
             Adapter { id:"serial-reader", name:"Serial line reader", transport:"serial", version:"1.0.0",
             actions:[Action{id:"sample.read",op:"line.read",value:""}] }]
         grants: [Grant { target:"@desk", adapter:"lamp-bridge", transport:"network",
-            capabilities:["brightness.read"], expires:4600 }]
+            capabilities:["brightness.read"], expires:4600, agent:"desk-agent" }]
         events: [Entry { target:"@desk", adapter:"lamp-bridge", capability:"brightness.read",
             evidence:"bridge_reply", observed_at:929 }]
         name:"meter"
@@ -62,7 +62,7 @@ test "packaged app and MCP both use absolute workspace paths and separate argume
     assert config(s).is_empty()
 }
 
-test "all five views fit a native window and the scroll area starts below its toolbar" {
+test "all six views fit a native window and the scroll area starts below its toolbar" {
     let s = sample_state()
     use_device(mut s,0)
     toggle(mut s.only,"sample.read")
@@ -71,7 +71,7 @@ test "all five views fit a native window and the scroll area starts below its to
         let scene = ui.Scene.open<Msg>(2048,width,605.0)
         scene.prefer(.Instant)
         let window = ui.Window.headless(.Dark)
-        for page in [Page.Connections,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
+        for page in [Page.Connections,Page.Requests,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
             s.page = page
             scene.invalidate()
             let _ = scene.step_with(s,mut window,ui.OutlineText{},draw)

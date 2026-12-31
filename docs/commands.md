@@ -16,7 +16,11 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 | `draft_encode ID ACTION [INPUT]` | Preview the stream request in hex |
 | `draft_record ID ACTION HTTPS_URL FINDING` | Record a source using `target`, `capability`, `input` and `expected` |
 | `draft_attest ID ACTION SUMMARY` | Rerun fixtures and save the offline summary supplied in `input` |
-| `request_access SELECTOR ADAPTER IDS [BAUD]` | Create a [pending owner request](onboarding.md#hand-off-to-the-owner). MCP uses `target`, `input`, `capability` (comma-separated IDs) and optional `expected` (baud) |
+| `investigate SELECTOR [ADAPTER]` | Queue an investigation. Send the selector in `target` and the optional compatible adapter ID in `input` |
+| `probe ID` | Perform the approved inspection once, then return the cached result with current permissions |
+| `report ID` | Read stage, evidence, active aliases, capability status, development request and next question |
+| `finding ID ACTION STATUS JSON` | Supply an unimplemented capability in `capability`, status in `input` and JSON with `detail` and `source` in `expected` |
+| `request_access ID ADAPTER IDS [BAUD]` | Create a [pending owner request](onboarding.md#hand-off-to-the-owner). MCP uses `target`, `input`, `capability` (comma-separated IDs) and optional `expected` (baud) |
 | `connections` | List approved names, actions and expiry times without probing endpoints |
 | `demo` | Verify the synthetic temperature example |
 | `devices` | List serial ports, supported BLE advertisements and adapters. Linux also enumerates USB |
@@ -32,20 +36,24 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 
 See [named connections](connections.md) for supported endpoints, scope and wire formats. Supply an explicit capability for named hardware calls. Only `bridge.call` accepts an input string on those connections. Both `verify` and `loop` perform the operation again and can change device state.
 
-Grant hardware operations with `connect` first. The client passes a name such as `@glasses` as the target. Only `verify` and `loop` save full observations for `profile`.
+Grant hardware operations with `allow` or `connect` first. Named development clients must supply a completed investigation ID for `request_access`. The local CLI and legacy bare MCP server also accept a device selector. The client passes a name such as `@glasses` as the target. Only `verify` and `loop` save full observations for `profile`.
 
 ## Local commands
 
 | Command | Effect |
 |---|---|
+| `inbox` | List pending access requests and open investigations, including local endpoints and profile labels |
+| `permit ID` | Approve a limited investigation only |
+| `end ID` | Close the investigation and cancel its pending access requests. Existing grants remain until revoked or expired |
+| `build_plan ID ACTION` | Ask the agent to research or plan a missing capability. No new permissions |
 | `review REQUEST_ID` | Inspect the endpoint, scope, full definition and offline evidence locally |
-| `allow REQUEST_ID NAME` | Consume a pending request, install the reviewed definition if required and grant only the requested actions |
+| `allow REQUEST_ID NAME [--only IDS]` | Consume a pending request, install the reviewed definition if required and grant the selected subset or all requested actions |
 | `deny REQUEST_ID` | Discard a request without installing or granting |
 | `connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]` | Grant selected capabilities on one endpoint for one hour |
 | `revoke @NAME`, `revoke` | End one connection or all grants |
 | `activity [@NAME]` | Show up to 100 recent successful operations with names and times. Payloads and addresses are omitted |
 | `doctor`, `--version`, `--help` | Inspect the runtime |
-| `mcp [@NAME ...]` | Serve stdio requests in the current workspace. Names restrict the server to those connections |
+| `mcp [--agent LABEL \| @NAME ...]` | Use a distinct label for each development client or expose specific existing aliases to an operational client |
 | `sdk --help` | Show scaffold, validation, fixture, source and attestation commands |
 | `registry --help` | Show local registry operations and [index tools](../REGISTRY.md) |
 | `search [TERM]`, `install ID` | Search the active snapshot or install an indexed record |

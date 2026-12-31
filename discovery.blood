@@ -150,10 +150,11 @@ struct PreviousRead { target: str, adapter: str, capability: str, evidence: str,
 
 // Only summarize replies from the currently authorized endpoint and pinned
 // adapter. Never copy a saved value, alias or profile path into discovery.
-priv fn add_observations(mut devices: Vec<Discovered>) needs { std.sys.Fs, std.sys.Clock }
+priv fn add_observations(mut devices: Vec<Discovered>, agent: str) needs { std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
     for target in connection_targets()? {
         let .Some(route) = resolve_connection(target)? else { continue }
+        if agent!=OWNER && route.agent!=agent { continue }
         let profile = sdk_read(".local/profiles/${route.profile_key}.json",32768)
         let .Ok(read) = try std.json.decode<PreviousRead>(profile) else { continue }
         if read.target != target || read.adapter != route.adapter.id { continue }
@@ -173,14 +174,9 @@ priv fn add_observations(mut devices: Vec<Discovered>) needs { std.sys.Fs, std.s
     }
 }
 
-fn discovery_report(target: str) -> Discovery needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed } {
-    discovery_for(target,"")?
-}
-
 // A device label can confirm an exact local hint. Only the owner's public
 // model is copied into results. A label cannot authorize or select a driver.
-fn discovery_for(target: str, model: str) -> Discovery needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+fn discovery_as(target: str, model: str, agent: str) -> Discovery needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
     let bluetooth_error = ""
     let devices = endpoints(target,model,mut bluetooth_error)?
@@ -198,13 +194,13 @@ fn discovery_for(target: str, model: str) -> Discovery needs { std.sys.Fs, BlueB
             for i in 0..devices.len() { match_candidate(mut devices[i],a,"catalog") }
         }
     }
-    add_observations(mut devices)?
+    add_observations(mut devices,agent)?
     Discovery { devices:move devices, catalog_valid:!dir.is_empty(), bluetooth_error:move bluetooth_error }
 }
 
-fn discover(target: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+fn discover_as(target: str, agent: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
-    let result = discovery_report(target)?
+    let result = discovery_as(target,"",agent)?
     if !target.is_empty() && result.devices.is_empty() {
         if !result.bluetooth_error.is_empty() { return move result.bluetooth_error }
         return "Error: invalid or absent endpoint. Use discover or supply tcp:IP:PORT."

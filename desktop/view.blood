@@ -63,6 +63,7 @@ fn input_style(mut v: ui.View<Msg>) -> ui.FieldSpec {
 fn title(p: Page) -> str {
     match p {
         .Connections => "Connections"
+        .Requests => "Requests"
         .Pair => "Add device"
         .Adapters => "Adapters"
         .Agents => "Agent setup"
@@ -73,6 +74,7 @@ fn title(p: Page) -> str {
 fn symbol(p: Page) -> str {
     match p {
         .Connections => "cable.connector"
+        .Requests => "tray.full"
         .Pair => "plus.circle"
         .Adapters => "square.stack.3d.up"
         .Agents => "terminal"
@@ -88,7 +90,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.text("product","BloodLink",face(mut v,TEXT,20.0,ui.FACE_SEMIBOLD))
         }
         v.spacer("above",.Fill,.Fixed(26.0))
-        for item in [Page.Connections,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
+        for item in [Page.Connections,Page.Requests,Page.Pair,Page.Adapters,Page.Agents,Page.Activity] {
             let active = item == s.page
             let swatch = if active { RED } else { MUTED }
             let row = v.style(ui.Style{bg:.Some(rgb(if active {0x35262cu32} else {0x191a1fu32})),
@@ -96,6 +98,10 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             v.row(title(item),ui.Box{h:.Fixed(39.0),align:.Center,gap:10.0,pad:ui.Insets.xy(11.0,0.0),style:row}) { v =>
                 icon(mut v,symbol(item),swatch,16.0)
                 v.text("label",title(item),face(mut v,if active {TEXT} else {0xc3c6cf},13.5,ui.FACE_SEMIBOLD))
+                if item == .Requests && pending_count(s) > 0 {
+                    v.space()
+                    badge(mut v,"pending","${pending_count(s)}",RED)
+                }
             }
             v.on_click(.Go(item))
         }
@@ -112,6 +118,16 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
 }
 
 fn connection_list(s: State, mut v: ui.View<Msg>) {
+    if pending_count(s) > 0 {
+        v.col("inbox",card(mut v)) { v =>
+            v.row("pending",ui.Box.row(10.0)) { v =>
+                icon(mut v,"tray.full",RED,17.0)
+                heading(mut v,"label","Waiting for your approval")
+                v.space()
+                button(mut v,"review","Review requests",true,.Go(.Requests))
+            }
+        }
+    }
     if s.grants.is_empty() {
         let bg = v.style(ui.Style{radius:16.0,bg:.Some(rgb(PANEL)),border_w:1.0,border:.Some(rgb(LINE))})
         v.col("empty",ui.Box{style:bg,gap:14.0,h:.Fixed(268.0),align:.Center,justify:.Center}) { v =>
@@ -135,7 +151,7 @@ fn connection_list(s: State, mut v: ui.View<Msg>) {
             v.col("access",card(mut v)) { v =>
                 icon(mut v,"terminal",MUTED,18.0)
                 heading(mut v,"name","Configure an agent")
-                caption(mut v,"hint","Limit each client to named connections.")
+                caption(mut v,"hint","Let an agent request access to a device.")
                 button(mut v,"open","Agent setup",false,.Go(.Agents))
             }
         }
@@ -151,6 +167,7 @@ fn connection_list(s: State, mut v: ui.View<Msg>) {
                 badge(mut v,"expiry","$minutes min left",GREEN)
             }
             mono(mut v,"adapter",g.adapter)
+            if !g.agent.is_empty() { caption(mut v,"agent","Agent · ${g.agent}") }
             for i in 0..g.capabilities.len() {
                 v.row("cap$i",ui.Box.row(7.0)) { v =>
                     icon(mut v,"checkmark",GREEN,11.0)
@@ -303,21 +320,33 @@ fn has_adapter(s: State, id: str) -> bool {
 }
 
 fn agent_setup(s: State, mut v: ui.View<Msg>) {
+    v.col("named",card(mut v)) { v =>
+        heading(mut v,"heading","Connect a new agent")
+        caption(mut v,"help","Give this client a unique label. It can discover devices and prepare adapters. You approve each investigation and action in Requests.")
+        v.field("agent","Agent label (e.g. assistant)",s.agent,input_style(mut v),|move t| .Agent(move t))
+        if !s.agent.is_empty() && !valid_name(s.agent) {
+            caption(mut v,"format","Start with a lowercase letter. Use up to 63 lowercase letters, digits or hyphens. The name index is reserved.")
+        }
+        caption(mut v,"trust","Anyone using the same label shares that agent’s grants. Only configure clients you trust.")
+    }
     v.col("selection",card(mut v)) { v =>
-        heading(mut v,"heading","Choose connections for one agent")
-        caption(mut v,"help","Only the names selected here will be available through this MCP server.")
+        heading(mut v,"heading","Or share existing connections only")
+        caption(mut v,"help","Selecting connections clears the agent label and limits this server to the chosen names.")
         if s.grants.is_empty() { button(mut v,"new","Add device",true,.Go(.Pair)) }
         for g in s.grants {
             let checked = s.targets.contains(g.target)
             v.row(g.target,ui.Box.row(10.0)) { v =>
                 icon(mut v,if checked {"checkmark.square.fill"} else {"square"},if checked {GREEN} else {MUTED},16.0)
-                heading(mut v,"name",g.target)
+                v.col("identity",ui.Box.col(4.0)) { v =>
+                    mono(mut v,"name",g.target)
+                    if !g.agent.is_empty() { caption(mut v,"agent","Agent · ${g.agent}") }
+                }
                 caption(mut v,"caps",std.text.join(g.capabilities,", "))
             }
             v.on_click(.Target(g.target.clone()))
         }
     }
-    if s.targets.is_empty() { return }
+    if config(s).is_empty() { return }
     v.col("client",card(mut v)) { v =>
         v.row("heading",ui.Box.row(10.0)) { v =>
             heading(mut v,"title","MCP client configuration")
@@ -374,6 +403,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("toolbar",ui.Box.row(10.0)) { v =>
                 v.text("title",title(s.page),face(mut v,TEXT,26.0,ui.FACE_SEMIBOLD))
                 if s.page == .Connections { badge(mut v,"count","${s.grants.len()} active",GREEN) }
+                if s.page == .Requests && !s.pane.id.is_empty() {
+                    button(mut v,"back","All requests",false,.Go(.Requests))
+                }
                 v.space()
                 button(mut v,"reload","Refresh",false,.Reload)
                 if s.page == .Connections && !s.grants.is_empty() {
@@ -383,9 +415,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             if !s.note.is_empty() {
                 v.text_box("notice",s.note,.Fill,.Hug,face(mut v,if s.failed {RED} else {GREEN},13.0,ui.FACE_SEMIBOLD))
             }
-            v.scroll(title(s.page),ui.Box{h:.Fill,gap:14.0}) { v =>
+            let scroll = if s.page == .Requests && !s.pane.id.is_empty() { "request-${s.pane.id}" } else { title(s.page) }
+            v.scroll(scroll,ui.Box{h:.Fill,gap:14.0}) { v =>
                 match s.page {
                     .Connections => connection_list(s,mut v)
+                    .Requests => requests(s,mut v)
                     .Pair => pair(s,mut v)
                     .Adapters => adapters(s,mut v)
                     .Agents => agent_setup(s,mut v)

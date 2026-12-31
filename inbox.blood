@@ -1,0 +1,109 @@
+namespace bloodlink
+
+// The owner sees the exact local selector. Reports sent to agents omit it.
+@derive(std.Json)
+struct InboxRow {
+    id: str
+    kind: str
+    stage: str
+    model: str
+    transport: str
+    adapter: str
+    endpoint: str
+    expires: i64
+    only: str
+    agent: str
+}
+
+priv fn queue_ids(dir: str) -> Vec<str> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let ids = Vec.new<str>()
+    if !sdk_dir(dir,false) { return ids }
+    for item in std.sys.Fs.list(dir)? {
+        if item.name.len()==69 && item.name.ends_with(".json") && usb_hex(item.name[0..64],64) {
+            ids.push(item.name[0..64].clone())
+        }
+    }
+    ids.sort()
+    ids
+}
+
+fn inbox() -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    if !sdk_dir(".local",false) { return "[]" }
+    let items = Vec.new<InboxRow>()
+    for id in queue_ids(ACCESS_ROOT)? {
+        let .Some(p) = pending(id) else { continue }
+        if !request_fresh(p,std.sys.Clock.wall().ns) || !linked_request_active(p) { continue }
+        let model = p.adapter.clone()
+        let transport = ""
+        if access_material(p.adapter)? is .Some(m) {
+            if parse_adapter(m.raw) is .Some(a) && registry_digest(m.raw)==p.manifest_sha256 {
+                model=move a.name
+                transport=move a.transport
+            }
+        }
+        items.push(InboxRow {id:id.clone(),kind:"access",stage:"pending",model:move model,
+            transport:move transport,adapter:move p.adapter,endpoint:move p.endpoint,
+            expires:p.created_ns/1000000000+900,only:move p.only,agent:move p.agent})
+    }
+    for id in queue_ids(STUDIES)? {
+        let .Some(s) = active_study(id,OWNER) else { continue }
+        let stage = if study_adapter(s)? is .Some(a) { make_report(id,s,a)?.stage.clone() } else { "changed" }
+        let t = s.subject
+        items.push(InboxRow {id:id.clone(),kind:"investigation",stage:move stage,model:t.model.clone(),
+            transport:t.transport.clone(),adapter:t.adapter.clone(),endpoint:t.endpoint.clone(),
+            expires:study_expiry(s),only:study_scope(t),agent:t.agent.clone()})
+    }
+    std.json.encode(items)
+}
+
+fn development_task(key: str, rows: Vec<MapItem>, transport: str) -> str {
+    for row in rows {
+        if row.id!=key { continue }
+        if row.status=="investigating" { return "Research $key. Identify primary protocol sources, firmware compatibility and side effects. No live tests." }
+        if transport=="ble" { return "Plan $key. Check SDK and firmware compatibility. Outline a reviewed Blood driver or bridge, offline fixtures, consent and revocation tests. Obtain new approval before live use." }
+        return "Plan $key. Check adapter_spec. For supported operations use a fresh draft with independent fixtures, draft_test, draft_encode, draft_record and draft_attest. Otherwise describe the required driver or bridge. Investigate the new adapter separately before requesting live access."
+    }
+    "Review the updated report with the owner."
+}
+
+priv fn build_task(id: str, mut s: Investigation, a: Adapter, key: str) -> str needs {std.sys.Fs,std.sys.Clock}
+    fails {std.sys.IoError,std.Malformed} {
+    if !s.completed { return "Error: finish investigation first" }
+    for row in make_report(id,s,a)?.capabilities {
+        if row.id!=key || (row.status!="buildable" && row.status!="investigating") { continue }
+        let stage = if row.status=="buildable" { "build" } else { "research" }
+        let task = development_task(key,[row.clone()],a.transport)
+        s.build_requested=key.clone()
+        save_study(id,s)?
+        return "{\"stage\":\"$stage\",\"investigation_id\":\"$id\",\"capability\":\"$key\",\"detail\":${std.json.encode(row.detail)},\"source\":${std.json.encode(row.source)},\"task\":${std.json.encode(task)},\"live_allowed\":false}"
+    }
+    "Error: select a buildable or investigating capability from this report"
+}
+
+fn owner_study(args: Vec<str>) -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let cmd=args[0]
+    if cmd=="inbox" && args.len()==1 { return inbox()? }
+    if !((cmd=="build_plan" && args.len()==3) || ((cmd=="permit" || cmd=="end") && args.len()==2)) {
+        return "Error: inbox | permit ID | end ID | build_plan ID CAPABILITY"
+    }
+    if !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: no investigations" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    let id=args[1]
+    let .Some(s) = active_study(id,OWNER) else { return "Error: unknown or expired investigation" }
+    if cmd=="end" {
+        std.sys.Fs.remove("$STUDIES/$id.json")?
+        for rid in queue_ids(ACCESS_ROOT)? {
+            let .Some(p) = pending(rid) else { continue }
+            if p.investigation==id { std.sys.Fs.remove("$ACCESS_ROOT/$rid.json")? }
+        }
+        return "{\"stage\":\"ended\",\"investigation_id\":\"$id\",\"grants_revoked\":false}"
+    }
+    let .Some(a) = study_adapter(s)? else { return "Error: changed adapter. End this investigation." }
+    if cmd=="build_plan" { return build_task(id,mut s,a,args[2])? }
+    if s.permitted { return "Error: investigation already permitted" }
+    s.permitted=true
+    s.permitted_at=epoch()
+    save_study(id,s)?
+    "{\"stage\":\"permitted\",\"investigation_id\":\"$id\",\"operational_access\":false}"
+}

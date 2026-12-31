@@ -59,13 +59,13 @@ priv fn prepare_template(d: Discovered, id: str) -> str needs { std.sys.Fs } {
 
 // No network lookup, device I/O, installation or grant. Existing drafts are
 // checked in place. The agent can submit a different implementation via draft.
-fn onboard(target: str, id: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
+fn onboard_as(target: str, id: str, agent: str) -> str needs { std.sys.Fs, BlueBus, MacBle, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
     if target.is_empty() { return "Error: choose an endpoint with discover first" }
     if !id.is_empty() && (!valid_adapter_id(id) || bundled_adapter(id) || load_adapter(id)?.is_some()) {
         return "Error: choose a valid non-installed draft ID"
     }
-    let report = discovery_report(target)?
+    let report = discovery_as(target,"",agent)?
     if !report.bluetooth_error.is_empty() { return move report.bluetooth_error }
     if report.devices.is_empty() { return "Error: invalid or absent endpoint. Run discover again." }
     let d = report.devices[0]

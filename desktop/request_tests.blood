@@ -1,0 +1,183 @@
+namespace console
+
+fn example_inbox(stage: str) -> str {
+    let study = InboxItem {
+        id:"study",kind:"investigation",stage:stage.clone(),model:"Mentra Live",agent:"assistant",
+        transport:"ble",adapter:"mentra-live",endpoint:"ble:00000000-1212-3434-5656-000000000000",
+        expires:1800,only:"Check Bluetooth service and characteristic identifiers only. No telemetry, media or settings."
+    }
+    let access = InboxItem {
+        id:"access",kind:"access",stage:"pending",model:"Lamp bridge",agent:"assistant",
+        transport:"network",adapter:"lamp-bridge",endpoint:"tcp:127.0.0.1:9401",expires:1890,
+        only:"brightness.read,brightness.set"
+    }
+    let rows: Vec<InboxItem> = [study,access]
+    std.json.encode(rows)
+}
+
+fn example_report() -> str {
+    r#"{
+        "investigation_id":"study","stage":"report","agent":"assistant","model":"Mentra Live",
+        "adapter":"mentra-live","transport":"ble","observed_at":938,"authorized_targets":[],
+        "visible":["Bluetooth service and characteristic identifiers match."],
+        "capabilities":[
+            {"id":"device.inspect","status":"verified","permission":"investigation_only",
+                "detail":"Check Bluetooth services.","evidence":"Service discovered.","source":""},
+            {"id":"battery.read","status":"available","permission":"ungranted",
+                "detail":"Send a query for battery percentage.","evidence":"Declared by adapter.","source":""},
+            {"id":"status.read","status":"restricted","permission":"restricted",
+                "detail":"Check charging status.","evidence":"Declared by adapter.","source":""},
+            {"id":"camera.capture","status":"buildable","permission":"unavailable",
+                "detail":"Add a photo driver.","evidence":"Requires review.","source":"https://example.org/camera"},
+            {"id":"button.events","status":"investigating","permission":"unavailable",
+                "detail":"Research support.","evidence":"Agent finding only.","source":"https://example.org/button"},
+            {"id":"display.show","status":"unsupported","permission":"unavailable",
+                "detail":"No display.","evidence":"Model information.","source":"https://example.org/specs"}
+        ],
+        "observations":[],"build_requested":"","next":"Choose actions.","live_verified":true
+    }"#
+}
+
+fn example_review(draft: bool) -> str {
+    let source = if draft {"draft"} else {"installed"}
+    let proof = if draft {r#"{
+        "tests":{"mode":"offline","passed":true,"actions":2,"fixtures":4},"fixtures_sha256":"fixture-digest",
+        "sources":[{"capability":"brightness.read","source":"https://example.org/lamp",
+                    "finding":"Lamp protocol","offline_summary":"Four fixtures passed."}]
+    }"#} else {"null"}
+    let manifest = std.json.encode(sample_state().adapters[0])
+    let actions = std.json.encode(sample_state().adapters[0].actions)
+    let req = Scope {endpoint:"tcp:127.0.0.1:9401",agent:"assistant",adapter:"lamp-bridge",
+        only:"brightness.read,brightness.set",baud:"",source,manifest_sha256:"sample-digest"}
+    let extra = r#""stream_requests":[{"capability":"brightness.read","mode":"agent_input","request_hex":""}],
+        "action_details":[
+            {"id":"brightness.read","status":"available","permission":"ungranted",
+             "detail":"Send agent input to the bridge.","evidence":"Declared.","source":""},
+            {"id":"brightness.set","status":"available","permission":"ungranted",
+             "detail":"Bridge calls may change device state.","evidence":"Declared.","source":""}],
+        "live_verified":false"#
+    "{\"request_id\":\"access\",\"request\":${std.json.encode(req)},\"grant_seconds\":3600,\"requested_actions\":$actions,\"full_manifest\":$manifest,\"offline_evidence\":$proof,$extra}"
+}
+
+fn example_request(stage: str, index: u64) -> State {
+    let s = State { now:1000, page:.Requests }
+    replace_inbox(mut s,example_inbox(stage))
+    let item = s.inbox[index].clone()
+    s.pane.id = item.id.clone()
+    if index == 1 { load_detail(mut s,item,example_review(true)) }
+    else if stage=="report" { load_detail(mut s,item,example_report()) }
+    s
+}
+
+test "an agent label never creates an unscoped server or mixes with explicit targets" {
+    let s = sample_state()
+    s.agent = "desk-agent"
+    assert config(s).contains(r#""args":["mcp","--agent","desk-agent"]"#)
+    s.targets = ["@desk"]
+    assert config(s).is_empty()
+    s.targets = []
+    for invalid in ["--all","index","@desk","agent 1","Desk",""] {
+        s.agent = invalid.clone()
+        assert config(s).is_empty()
+    }
+}
+
+test "investigation consent only enables the agent check and a shortlist always needs separate review" {
+    let s = example_request("pending",0)
+    assert pending_count(s)==2 && !s.failed
+    let request = s.inbox[0].clone()
+    assert request_args(s.pane,request,.Permit,s.now)==["permit","study"]
+    assert request_args(s.pane,request,.End,s.now)==["end","study"]
+    assert request_args(s.pane,request,.Allow,s.now).is_empty()
+    assert request_args(s.pane,request,.Permit,1800).is_empty()
+    replace_inbox(mut s,example_inbox("report"))
+    let row = s.inbox[0].clone()
+    load_detail(mut s,row,example_report())
+    assert !s.failed && s.pane.findings.is_some() && pending_count(s)==1
+    assert request_args(s.pane,row,.Permit,s.now).is_empty()
+    assert request_args(s.pane,row,.Review,s.now).is_empty()
+    for cap in ["status.read","camera.capture","button.events","display.show","unknown"] {
+        s.pane.checked = [cap.clone()]
+        assert request_args(s.pane,row,.Review,s.now).is_empty()
+    }
+    assert request_args(s.pane,row,.Build("camera.capture"),s.now)==["build_plan","study","camera.capture"]
+    assert request_args(s.pane,row,.Build("button.events"),s.now)==["build_plan","study","button.events"]
+    assert request_args(s.pane,row,.Build("display.show"),s.now).is_empty()
+    s.pane.checked = ["battery.read"]
+    let args = request_args(s.pane,row,.Review,s.now)
+    assert args==["request_access","study","mentra-live","battery.read"]
+    finish_request(mut s,args,r#"{"stage":"pending","request_id":"access"}"#)
+    assert s.pane.id=="access" && s.pane.checked.is_empty() && s.pane.access.is_none()
+}
+
+test "owner access requires a matching review and explicit actions in the requested set" {
+    let s = example_request("report",1)
+    let row = s.inbox[1].clone()
+    assert !s.failed && s.pane.access.is_some() && s.pane.checked.is_empty()
+    assert request_args(s.pane,row,.Deny,s.now)==["deny","access"]
+    assert request_args(s.pane,row,.Permit,s.now).is_empty()
+    load_detail(mut s,row,example_review(false))
+    assert !s.failed && s.pane.access.is_some()
+    s.pane.name = "desk"
+    assert request_args(s.pane,row,.Allow,s.now).is_empty()
+    toggle(mut s.pane.checked,"brightness.read")
+    replace_inbox(mut s,example_inbox("report"))
+    assert request_args(s.pane,row,.Allow,s.now)==["allow","access","desk","--only","brightness.read"]
+    assert request_args(s.pane,row,.Allow,1890).is_empty()
+    toggle(mut s.pane.checked,"extra")
+    assert request_args(s.pane,row,.Allow,s.now).is_empty()
+    row.endpoint = "tcp:127.0.0.1:9402"
+    load_detail(mut s,row,example_review(false))
+    assert s.failed && s.pane.checked.is_empty() && s.pane.access.is_none()
+    replace_inbox(mut s,"[]")
+    assert s.pane.id.is_empty()
+}
+
+test "a serial shortlist specifies baud and changes to the report clear stale choices" {
+    let s = example_request("report",0)
+    let row = s.inbox[0].clone()
+    row.transport = "serial"
+    row.adapter = "serial-reader"
+    row.model = "Serial reader"
+    row.endpoint = "serial:/dev/cu.sample"
+    let data = r#"{"investigation_id":"study","stage":"report","agent":"assistant","transport":"serial",
+        "model":"Serial reader","adapter":"serial-reader","observed_at":956,"visible":["Adapter metadata"],
+        "capabilities":[{"id":"sample.read","status":"available","permission":"ungranted",
+        "detail":"Read one line.","evidence":"Declared.","source":""}],"observations":[],
+        "authorized_targets":[],"build_requested":"","next":"Review."}"#
+    load_detail(mut s,row,data)
+    s.pane.baud = "115200"
+    s.pane.checked = ["sample.read"]
+    assert request_args(s.pane,row,.Review,s.now)==["request_access","study","serial-reader","sample.read","115200"]
+    load_detail(mut s,row,data.replace("ungranted","allowed"))
+    assert s.pane.checked.is_empty() && request_args(s.pane,row,.Review,s.now).is_empty()
+    s.pane.checked = ["sample.read"]
+    load_detail(mut s,row,data.replace("assistant","another-client"))
+    assert s.failed && s.pane.checked.is_empty() && s.pane.findings.is_none()
+}
+
+test "native requests, report choices and grant controls fit the minimum window" {
+    let scene = ui.Scene.open<Msg>(2048,880.0,605.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let body = ui.key("root").child("body")
+    for mode in ["list","pending","report","access"] {
+        let s = example_request(if mode=="pending" {"pending"} else {"report"},if mode=="access" {1u64} else {0u64})
+        assert !s.failed
+        if mode=="list" { s.pane = RequestPane {} }
+        if mode=="report" { s.pane.checked = ["battery.read"] }
+        if mode=="access" { s.pane.name = "desk"; s.pane.checked = ["brightness.read"] }
+        scene.invalidate()
+        let _ = scene.step_with(s,mut window,ui.OutlineText{},draw)
+        let key = if mode=="list" {body.child("Requests")} else {body.child("request-${s.pane.id}")}
+        let scroll = scene.rect_of(key) ?? ui.Rect.zero()
+        let action = if mode=="list" {key.child("access").child("links").child("open")}
+            else if mode=="pending" {key.child("device").child("decision").child("permit")}
+            else if mode=="report" {key.child("review").child("submit")}
+            else {key.child("decision").child("buttons").child("allow")}
+        let button_box = scene.rect_of(action) ?? ui.Rect.zero()
+        assert scroll.w >= 600.0 && scroll.h > 400.0
+        assert button_box.x >= scroll.x && button_box.right() <= scroll.right()
+        assert button_box.h >= 30.0
+    }
+}

@@ -31,6 +31,7 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         capacity: 2048
     })
     if s.scanning { sh.every("check", std.time.millis(50), .Tick) }
+    else if s.page == .Requests { sh.every("inbox", std.time.seconds(4), .Tick) }
     else { sh.every("refresh", std.time.seconds(20), .Tick) }
 }
 
@@ -75,7 +76,7 @@ pub fn main() -> u8 {
         while step(mut r,mut s) {
             if r.open_error_count() > 0 { return 2 }
             if s.scanning { scan(mut r,mut s); r.invalidate_all() }
-            if s.copy && !s.targets.is_empty() {
+            if s.copy && !config(s).is_empty() {
                 s.copy = false
                 let ok = ui.WindowHost.clipboard_write(r.window_handle(ui.app.MAIN),config(s)) == 1
                 s.note = if ok { "MCP configuration copied." } else { "Could not write to the clipboard." }

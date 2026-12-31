@@ -1,0 +1,237 @@
+namespace console
+
+// All entries and decisions are keyed by the runtime's immutable request ID.
+// Polling never runs a probe, contacts a device or makes a grant.
+@derive(std.Json)
+struct InboxItem {
+    id: str, kind: str, stage: str, agent: str, model: str, transport: str, adapter: str,
+    endpoint: str, expires: i64, only: str
+}
+@derive(std.Json)
+struct Finding { id: str, status: str, permission: str, detail: str, evidence: str, source: str }
+@derive(std.Json)
+struct Observation { capability: str, evidence: str, observed_at: i64 }
+@derive(std.Json)
+struct DeviceReport {
+    investigation_id: str, agent: str, stage: str, model: str, transport: str, adapter: str,
+    observed_at: i64, visible: Vec<str>, capabilities: Vec<Finding>, next: str, build_requested: str,
+    observations: Vec<Observation>, authorized_targets: Vec<str>
+}
+
+@derive(std.Json)
+struct Scope {
+    endpoint: str, agent: str, adapter: str, only: str, baud: str, source: str, manifest_sha256: str
+}
+@derive(std.Json)
+struct Wire { capability: str, mode: str, request_hex: str }
+@derive(std.Json)
+struct EvidenceTests { passed: bool, mode: str, actions: u64, fixtures: u64 }
+@derive(std.Json)
+struct EvidenceSource { capability: str, source: str, finding: str, offline_summary: str }
+@derive(std.Json)
+struct Evidence { tests: EvidenceTests, fixtures_sha256: str, sources: Vec<EvidenceSource> }
+@derive(std.Json)
+struct AccessReview {
+    request_id: str, request: Scope, grant_seconds: i64, requested_actions: Vec<Action>,
+    stream_requests: Vec<Wire>, full_manifest: Adapter, offline_evidence: Option<Evidence>,
+    action_details: Vec<Finding>
+}
+
+struct RequestPane {
+    id: str = ""
+    name: str = ""
+    baud: str = "9600"
+    checked: Vec<str> = []
+    access: Option<AccessReview> = .None
+    findings: Option<DeviceReport> = .None
+}
+
+enum RequestEvent { Open(str), Choose(str), Name(str), Baud(str), Permit, End, Build(str), Review, Allow, Deny }
+
+fn pending_count(s: State) -> u64 {
+    let n = 0u64
+    for item in s.inbox { if item.stage == "pending" { n += 1 } }
+    n
+}
+
+fn selectable(f: Finding) -> bool {
+    (f.status == "verified" || f.status == "available") &&
+        (f.permission == "ungranted" || f.permission == "investigation_only")
+}
+
+fn can_review(d: DeviceReport, selected: Vec<str>) -> bool {
+    for cap in selected {
+        let found = false
+        for f in d.capabilities { if f.id == cap && selectable(f) { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn valid_review(item: InboxItem, review: AccessReview) -> bool {
+    let req = review.request
+    if item.kind != "access" || item.stage != "pending" || review.request_id != item.id ||
+        req.endpoint != item.endpoint || req.agent != item.agent || req.adapter != item.adapter ||
+        req.only != item.only || review.full_manifest.id != req.adapter ||
+        review.full_manifest.transport != item.transport || review.grant_seconds != 3600 ||
+        (req.source == "draft" && review.offline_evidence.is_none()) { return false }
+    let names = req.only.split(",")
+    let seen = Vec.new<str>()
+    for action in review.requested_actions {
+        if !names.contains(action.id) || seen.contains(action.id) || action.id.is_empty() { return false }
+        let explained = false
+        for f in review.action_details { if f.id == action.id && !f.detail.is_empty() { explained = true } }
+        if !explained { return false }
+        seen.push(action.id.clone())
+    }
+    !seen.is_empty() && seen.len() == names.len()
+}
+
+fn load_detail(mut s: State, item: InboxItem, json: str) {
+    if item.kind == "access" {
+        if (try std.json.decode<AccessReview>(json)) is .Ok(review) {
+            if valid_review(item,review) {
+                s.pane.access = .Some(move review)
+                return
+            }
+        }
+    } else if item.kind == "investigation" {
+        if (try std.json.decode<DeviceReport>(json)) is .Ok(d) {
+            if d.investigation_id == item.id && d.agent == item.agent && d.stage == item.stage &&
+                d.adapter == item.adapter && d.transport == item.transport {
+                if !can_review(d,s.pane.checked) { s.pane.checked = [] }
+                s.pane.findings = .Some(move d)
+                return
+            }
+        }
+    }
+    s.pane = RequestPane {id:item.id.clone()}
+    report(mut s,if json.starts_with("Error:") {json.clone()} else {"Could not verify this request. Refresh to try again."},true)
+}
+
+fn replace_inbox(mut s: State, json: str) {
+    let .Ok(items) = try std.json.decode<Vec<InboxItem>>(json) else {
+        s.inbox = []
+        s.pane = RequestPane {}
+        if s.page == .Requests { report(mut s,json,true) }
+        return
+    }
+    if !s.pane.id.is_empty() {
+        let keep = false
+        for item in items {
+            if item.id != s.pane.id || item.expires <= s.now { continue }
+            keep = true
+            for prior in s.inbox {
+                if prior.id == item.id && std.json.encode(prior) != std.json.encode(item) {
+                    s.pane = RequestPane {id:item.id.clone()}
+                }
+            }
+        }
+        if !keep {
+            s.pane = RequestPane {}
+            report(mut s,"This request has expired or was closed.",false)
+        }
+    }
+    s.inbox = move items
+}
+
+fn read_inbox(mut s: State) needs { std.sys.Process } {
+    let json = cli(s.root,["inbox"])
+    replace_inbox(mut s,json)
+    if s.page != .Requests || s.pane.id.is_empty() { return }
+    for item in s.inbox {
+        if item.id != s.pane.id { continue }
+        if item.kind == "investigation" && item.stage == "pending" { return }
+        let verb = if item.kind=="access" { "review" } else { "report" }
+        let result = cli(s.root,[verb,item.id.clone()])
+        let row = item.clone()
+        load_detail(mut s,row,result)
+        return
+    }
+}
+
+// Even a report shortlist goes through a new, separately reviewed access request.
+fn request_args(p: RequestPane, row: InboxItem, e: RequestEvent, now: i64) -> Vec<str> {
+    if p.id.is_empty() || p.id != row.id || row.expires <= now { return [] }
+    let id = row.id
+    if row.kind == "investigation" {
+        if e is .End { return ["end",id.clone()] }
+        if e is .Permit && row.stage == "pending" { return ["permit",id.clone()] }
+        let .Some(d) = p.findings else { return [] }
+        if d.investigation_id != id || d.stage != row.stage || d.agent != row.agent { return [] }
+        if e is .Build(cap) {
+            for f in d.capabilities {
+                if f.id == cap && (f.status == "buildable" || f.status == "investigating") {
+                    return ["build_plan",id.clone(),cap.clone()]
+                }
+            }
+        }
+        if !(e is .Review) || p.checked.is_empty() || d.adapter.is_empty() { return [] }
+        if !can_review(d,p.checked) { return [] }
+        let args: Vec<str> = ["request_access",id.clone(),d.adapter.clone(),std.text.join(p.checked,",")]
+        if d.transport == "serial" {
+            if p.baud.trim().is_empty() { return [] }
+            args.push(p.baud.trim())
+        }
+        return move args
+    }
+    if row.kind != "access" || row.stage != "pending" { return [] }
+    if e is .Deny { return ["deny",id.clone()] }
+    let .Some(review) = p.access else { return [] }
+    let name = p.name.trim()
+    if !(e is .Allow) || !valid_review(row,review) || p.checked.is_empty() || !valid_name(name) { return [] }
+    let names = row.only.split(",")
+    for cap in p.checked { if !names.contains(cap) { return [] } }
+    ["allow",id.clone(),name,"--only",std.text.join(p.checked,",")]
+}
+
+fn response_field(result: str, key: str) -> str {
+    let .Ok(c) = try std.json.Cursor.new(result).field(key) else { return "" }
+    c.as_str() ?? ""
+}
+
+fn finish_request(mut s: State, args: Vec<str>, result: str) {
+    let cmd = args[0]
+    let stage = response_field(result,"stage")
+    let same = response_field(result,"investigation_id") == args[1]
+    if cmd == "permit" && same && stage == "permitted" {
+        report(mut s,"Investigation allowed. Device actions require separate approval.",false)
+    } else if cmd == "end" && same && stage == "ended" {
+        s.pane = RequestPane {}
+        report(mut s,"Investigation closed. Use Connections to revoke existing grants.",false)
+    } else if cmd == "build_plan" && same && (stage == "build" || stage == "research") && response_field(result,"capability") == args[2] {
+        report(mut s,"${response_field(result,"task")} No device access granted.",false)
+    } else if cmd == "request_access" && stage == "pending" && !response_field(result,"request_id").is_empty() {
+        s.pane = RequestPane { id:response_field(result,"request_id") }
+        report(mut s,"Review the commands and select each action to allow.",false)
+    } else if cmd == "allow" && stage == "approved" && response_field(result,"target") == "@${args[2]}" &&
+        response_field(result,"only") == args[4] {
+        s.pane = RequestPane {}
+        report(mut s,"Allowed @${args[2]} for one hour. Revoke anytime in Connections.",false)
+    } else if cmd == "deny" && response_field(result,"denied") == args[1] {
+        s.pane = RequestPane {}
+        report(mut s,"Access denied.",false)
+    } else {
+        report(mut s,if result.starts_with("Error:") {result.clone()} else {"Could not confirm the decision. Refresh Requests and Connections."},true)
+    }
+}
+
+fn handle_request(mut s: State, move e: RequestEvent) needs { std.sys.Process, std.sys.Clock } {
+    if s.page != .Requests { return }
+    if e is .Open(id) {
+        s.pane = RequestPane {id:id.clone()}
+        read_grants(mut s)
+        return
+    }
+    if e is .Choose(cap) { toggle(mut s.pane.checked,cap); return }
+    if e is .Name(name) { s.pane.name = name.clone(); return }
+    if e is .Baud(rate) { s.pane.baud = rate.clone(); return }
+    let args = Vec.new<str>()
+    for row in s.inbox {
+        if row.id == s.pane.id { args = request_args(s.pane,row,e,std.sys.Clock.wall().ns / 1000000000) }
+    }
+    if args.is_empty() { report(mut s,"Check the request, name and selected actions.",true); return }
+    let result = cli(s.root,args)
+    finish_request(mut s,args,result)
+    read_grants(mut s)
+}

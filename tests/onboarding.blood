@@ -73,7 +73,7 @@ enum Server { Developer, Scoped }
 // Start a new MCP process for each round trip to exercise persisted state.
 fn mcp(h: Harness, server: Server, call: Call, denied: bool) -> str
     needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Mismatch } {
-    let args: Vec<str> = if server is .Scoped { ["mcp","@scope"] } else { ["mcp"] }
+    let args: Vec<str> = if server is .Scoped { ["mcp","@scope"] } else { ["mcp","--agent","bench-agent"] }
     let messages = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"onboarding","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodlink","arguments":CALL}}
@@ -136,6 +136,18 @@ fn develop(h: Harness, endpoint: str) -> str
     let candidate = mcp(h,.Developer,Call {action:"catalog_review",target:"tcp-instrument"},false)?
     expect(candidate.contains("*IDN?") && !candidate.contains("SCALe?"),"review the actual generic command")?
 
+    // Start without a driver. The owner's development request lets the agent
+    // prepare and test a new adapter, but it cannot authorize any device I/O.
+    let unknown = mcp(h,.Developer,Call {action:"investigate",target:endpoint.clone()},false)?
+    let initial = std.json.Cursor.new(unknown).field("investigation_id")?.as_str()?
+    let _ = cli(h,["permit",initial.clone()])?
+    let _ = mcp(h,.Developer,Call {action:"probe",target:initial.clone()},false)?
+    let detail = r#"{"detail":"Channel scale requires a dedicated SCPI read adapter.","source":"https://www.rigol.com/dam/global/downloads/brochures/en/program-guide/oscilloscopes/DS1000Z_ProgrammingGuide_EN.pdf#page=30"}"#
+    let _ = mcp(h,.Developer,Call {action:"finding",target:initial.clone(),capability:"ch1.scale.read",input:"buildable",expected:detail},false)?
+    let _ = cli(h,["build_plan",initial.clone(),"ch1.scale.read"])?
+    let plan = mcp(h,.Developer,Call {action:"report",target:initial.clone()},false)?
+    expect(std.json.Cursor.new(plan).field("build_requested")?.as_str()?=="ch1.scale.read","agent sees requested development")?
+    no_access(h)?
     let spec = mcp(h,.Developer,Call { action:"adapter_spec" },false)?
     let schema = std.json.Cursor.new(spec)
     expect(schema.field("schema")?.as_u64()? == 2 &&
@@ -168,6 +180,15 @@ fn develop(h: Harness, endpoint: str) -> str
         input:"Two offline fixtures passed including the manual response 1.000000e+00. No hardware was queried."
     },false)?
     expect(std.json.Cursor.new(proof).field("stage")?.as_str()? == "review","attest the fixture")?
+    access.target=initial.clone()
+    let _ = mcp(h,.Developer,access,true)?
+    let _ = cli(h,["end",initial.clone()])?
+    let study = mcp(h,.Developer,Call {action:"investigate",target:endpoint.clone(),input:"rigol-ds1054z"},false)?
+    let sid = std.json.Cursor.new(study).field("investigation_id")?.as_str()?
+    let _ = cli(h,["permit",sid.clone()])?
+    let findings = mcp(h,.Developer,Call {action:"probe",target:sid.clone()},false)?
+    expect(findings.contains("ch1.scale.read") && !findings.contains(endpoint),"inspection lists the tested draft privately")?
+    access.target=sid.clone()
     let request = mcp(h,.Developer,access,false)?
     let pending = std.json.Cursor.new(request)
     let id = pending.field("request_id")?.as_str()?
@@ -222,7 +243,12 @@ fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sy
     expect(result.field("target")?.as_str()? == "@scope" && result.field("adapter")?.as_str()? == "rigol-ds1054z" &&
            result.field("capability")?.as_str()? == "ch1.scale.read" && result.field("value")?.as_str()? == "2.500000e-01" &&
            result.field("evidence")?.as_str()? == "transport_reply","independent instrument response")?
+    let sid = proposal.field("investigation")?.as_str()?
+    let report = mcp(h,.Developer,Call {action:"report",target:sid.clone()},false)?
+    expect(std.json.Cursor.new(report).field("capabilities")?.index(0)?.field("status")?.as_str()?=="verified" &&
+        !report.contains("2.500000e-01"),"installed draft keeps its investigation and excludes values")?
     let _ = cli(h,["revoke","@scope"])?
+    let _ = cli(h,["end",sid.clone()])?
     expect(mcp(h,.Scoped,read,true)?.contains("connection missing"),"revoked MCP invoke must fail")?
     let replay = std.sys.Process.run_status(command(h,["allow",id.clone(),"another"]))?
     expect(replay.status == .Code { code: 1 } && replay.stderr.contains("consumed"),"request cannot be replayed")?

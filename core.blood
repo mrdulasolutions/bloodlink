@@ -16,12 +16,12 @@ fn ble_address(s:str)->bool {
     mac_selector(s) || ble_valid(s)
 }
 
-fn inventory()->str needs {std.sys.Fs,BlueBus, MacBle,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+fn inventory(agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     let usb=std.json.encode(usb_list("/sys/bus/usb/devices")?)
     let ble=ble_devices()
     let devices=if ble.starts_with("Error:") {std.json.encode(ble)} else {ble.clone()}
     let serial=std.json.encode(serial_list())
-    let active=connections()?
+    let active=connections(agent)?
     let installed=std.json.encode(list_adapters()?)
     "{\"usb\":${usb},\"ble\":${devices},\"serial\":$serial,\"connections\":$active,\"adapters\":${installed}}"
 }
@@ -51,10 +51,14 @@ fn ble_operation(target:str,op:str)->str needs {BlueBus, MacBle,std.sys.Clock} {
 }
 
 fn perform(req:Request)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    perform_as(req,OWNER)?
+}
+
+fn perform_as(req:Request,agent:str)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
     let cmd=req.action
-    if cmd=="connections" { return connections()? }
-    if cmd=="session" { return protocol_session(req.target,req.input) }
-    if cmd=="devices" { return inventory()? }
+    if cmd=="connections" { return connections(agent)? }
+    if cmd=="session" { return protocol_session_as(req.target,req.input,agent) }
+    if cmd=="devices" { return inventory(agent)? }
     if cmd=="registry" { return std.json.encode(list_adapters()?) }
     if cmd=="demo" { return perform(Request{action:"loop",target:"demo-sensor",capability:"temperature.read",input:"235",expected:"23.5"})? }
     let target=req.target
@@ -62,6 +66,7 @@ fn perform(req:Request)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.s
     let named=target.starts_with("@")
     let route=if named {
         let .Some(link)=resolve_connection(target)? else { return "Error: connection missing, expired or changed. Check connections." }
+        if agent!=OWNER && link.agent!=agent { return "Error: connection unavailable for this agent" }
         move link
     } else {
         let key=target
@@ -98,7 +103,10 @@ fn perform(req:Request)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.s
             let proof=if op.op=="bridge.call" {"bridge_reply"} else if stream_operation(op.op) {"transport_reply"}
                 else if op.op.starts_with("usb.") || op.op.starts_with("ble.") {"device_read"} else if matched {"fixture_passed"} else {"computed"}
             let record="{\"target\":${std.json.encode(target)},\"adapter\":${std.json.encode(id)},\"capability\":${std.json.encode(capability)},\"evidence\":${std.json.encode(proof)},\"value\":${value},\"observed_at\":${epoch()}}"
-            if named { log_activity(target,id,capability,proof,epoch()) }
+            if named {
+                log_activity(target,id,capability,proof,epoch())
+                if !route.investigation.is_empty() { note_success(route.profile_key,capability,proof) }
+            }
             if cmd=="loop" || cmd=="verify" {
                 std.sys.Fs.make_dir_all(".local/profiles")?
                 std.sys.write_text(".local/profiles/${route.profile_key}.json",record)?

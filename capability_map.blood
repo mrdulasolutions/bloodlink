@@ -1,0 +1,153 @@
+namespace bloodlink
+
+/// A report is descriptive only. The live dispatcher consults the owner's grants.
+@derive(std.Json)
+struct MapItem {
+    id: str
+    status: str
+    permission: str
+    detail: str
+    evidence: str
+    source: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Finding {
+    id: str
+    status: str
+    detail: str
+    source: str
+}
+
+// References are displayed for review, never fetched. Accept simple HTTPS
+// references with a DNS name and no credentials, port or control characters.
+priv fn finding_source(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 || url.len() > 512 { return false }
+    let end = url.len()
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 64 || c == 92 { return false }
+        if end == url.len() && (c == 47 || c == 63 || c == 35) { end = i }
+    }
+    if end <= 8 || end > 261 { return false }
+    let host = url[8..end].clone()
+    let labels = host.split(".")
+    if labels.len() < 2 || labels[labels.len()-1].len() < 2 { return false }
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() {
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+            if i+1 == labels.len() || (c != 45 && (c < 48 || c > 57)) { return false }
+        }
+    }
+    true
+}
+
+fn valid_finding(f: Finding) -> bool {
+    if !registry_identifier(f.id,true) || f.id.ends_with(".") || f.id.contains("..") ||
+       f.detail.len() > 512 || f.detail.trim().is_empty() { return false }
+    for c in f.detail.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) ||
+           (c >= 8294 && c <= 8297) { return false }
+    }
+    if f.status == "investigating" && f.source.is_empty() { return true }
+    (f.status == "investigating" || f.status == "buildable" || f.status == "unsupported") &&
+        finding_source(f.source)
+}
+
+// Manufacturer references describe development paths, never observed hardware.
+// Check SDK/platform support first (https://docs.mentraglass.com/bluetooth-sdk/macos).
+priv fn model_notes(a: Adapter) -> Vec<MapItem> {
+    if a.id != "mentra-live" || a.transport != "ble" || a.actions.is_empty() { return [] }
+    let sdk = "Mentra SDK documentation only. Check platform and firmware compatibility before testing."
+    let events = "https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/api-reference.md#react-native-events"
+    [
+        MapItem {id:"camera.capture",status:"buildable",permission:"unavailable",
+            detail:"Add a photo driver and an owner-approved JPEG receiver. Check camera readiness and require consent for each capture and transfer.",
+            evidence:sdk.clone(),source:"https://docs.mentraglass.com/bluetooth-sdk/camera-streaming"},
+        MapItem {id:"microphone.stream",status:"buildable",permission:"unavailable",
+            detail:"Add a timed audio session with separate microphone consent. Select the glasses mic, protect the audio stream and stop capture on revocation.",
+            evidence:sdk.clone(),source:"https://docs.mentraglass.com/bluetooth-sdk/audio"},
+        MapItem {id:"button.events",status:"buildable",permission:"unavailable",
+            detail:"Subscribe to button_press events through a driver. Check button behavior on this firmware and limit how long the agent can listen.",
+            evidence:sdk.clone(),source:events.clone()},
+        MapItem {id:"battery.monitor",status:"buildable",permission:"unavailable",
+            detail:"Add a separate, time-limited battery_status subscription for continuous monitoring. Handle disconnects and stop on revocation.",
+            evidence:sdk.clone(),source:events.clone()},
+        MapItem {id:"display.show",status:"unsupported",permission:"unavailable",
+            detail:"Mentra Live has no built-in display for text or graphics.",
+            evidence:"Mentra model comparison. This applies to the Live model only.",
+            source:"https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/hardware-integration.md#model-differences"},
+    ]
+}
+
+fn reserved_finding(adapter: Adapter, id: str) -> bool {
+    if sdk_find(adapter,id) < adapter.actions.len() { return true }
+    for note in model_notes(adapter) { if note.id == id { return true } }
+    false
+}
+
+priv fn operation_detail(op: Operation) -> str {
+    if op.op == "ble.inspect" { return "Discover Bluetooth services and characteristics for the Mentra connection." }
+    if op.op == "ble.battery" { return "Send a Bluetooth query for battery percentage and voltage." }
+    if op.op == "ble.status" { return "Send a Bluetooth query for readiness and charging status, if reported." }
+    if op.op == "usb.describe" { return "Read USB descriptors and interface information from Linux." }
+    if op.op == "usb.field" { return "Read the USB descriptor field ${op.value} from Linux." }
+    if op.op == "bridge.call" { return "Send the agent's input to the bridge as JSON. The bridge may change device state." }
+    if op.op == "line.request" { return "Send a fixed command followed by a newline and read one reply. The command may change device state." }
+    if op.op == "line.read" { return "Read one line without sending a command." }
+    if op.op == "line.stream" { return "Read ${op.value} lines without sending a command." }
+    if op.op == "binary.request" {
+        return "Send a fixed binary command and read ${binary_reply_size(op.op,op.value)} bytes. The command may change device state."
+    }
+    if op.op == "binary.read" { return "Read ${op.value} bytes without sending a command." }
+    ""
+}
+
+priv fn operation_evidence(op: Operation) -> str {
+    if op.op == "bridge.call" { return "The bridge replied. Physical device identity and effects remain unconfirmed." }
+    if stream_operation(op.op) { return "The transport returned data. Physical device identity and effects remain unconfirmed." }
+    if op.op == "usb.describe" || op.op == "usb.field" { return "Linux returned USB descriptor data." }
+    if op.op == "ble.inspect" { return "Bluetooth service and characteristic discovery succeeded. Telemetry requires separate calls." }
+    "The Bluetooth endpoint returned a matching telemetry reply."
+}
+
+fn implemented_rows(adapter: Adapter, granted: Vec<str>, verified: Vec<str>,
+                   declined: Vec<str>, inspected: bool) -> Vec<MapItem> {
+    let rows = Vec.new<MapItem>()
+    let seen = std.Set.new<str>()
+    for op in adapter.actions {
+        if !seen.insert(op.id.clone()) || !registry_operation(adapter,op) { continue }
+        let detail = operation_detail(op)
+        if detail.is_empty() { continue } // Offline transforms cannot establish a hardware capability.
+        let inspected_here = inspected && op.id == "device.inspect" &&
+            (op.op == "ble.inspect" || op.op == "usb.describe")
+        let allowed = granted.contains(op.id)
+        let withheld = !allowed && (declined.contains(op.id) || !granted.is_empty())
+        let observed = inspected_here || (allowed && verified.contains(op.id))
+        let status = if withheld { "restricted" } else if observed { "verified" } else { "available" }
+        let permission = if withheld { "restricted" } else if allowed { "allowed" }
+            else if inspected_here { "investigation_only" } else { "ungranted" }
+        let evidence = if observed { operation_evidence(op) } else { "Declared by the adapter. No successful live call recorded." }
+        rows.push(MapItem {id:op.id.clone(),status,permission,detail:move detail,evidence:move evidence,source:""})
+    }
+    move rows
+}
+
+fn capability_rows(adapter: Adapter, findings: Vec<Finding>, granted: Vec<str>, verified: Vec<str>,
+                   declined: Vec<str>, inspected: bool) -> Vec<MapItem> {
+    let rows = implemented_rows(adapter,granted,verified,declined,inspected)
+    let seen = std.Set.new<str>()
+    for row in rows { let _ = seen.insert(row.id.clone()) }
+    for note in move model_notes(adapter) {
+        if seen.insert(note.id.clone()) { rows.push(move note) }
+    }
+    for f in findings {
+        if !valid_finding(f) || !seen.insert(f.id.clone()) { continue }
+        rows.push(MapItem {id:f.id.clone(),status:f.status.clone(),permission:"unavailable",detail:f.detail.clone(),
+            evidence:"Agent finding only. Review the source and feasibility independently.",source:f.source.clone()})
+    }
+    move rows
+}

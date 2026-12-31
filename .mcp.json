@@ -1,1 +1,1 @@
-{"mcpServers":{"bloodlink":{"command":"./bloodlink","args":["mcp"]}}}
+{"mcpServers":{"bloodlink":{"command":"./bloodlink","args":["mcp","--agent","workspace"]}}}

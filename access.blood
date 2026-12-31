@@ -13,6 +13,8 @@ struct AccessRequest {
     manifest_sha256: str
     evidence_sha256: str
     created_ns: i64
+    agent: str = ""
+    investigation: str = ""
 }
 
 struct AccessMaterial {
@@ -29,10 +31,10 @@ struct DraftEvidence {
     offline_summary: str
 }
 
-priv const ACCESS_ROOT: str = ".local/requests"
+const ACCESS_ROOT: str = ".local/requests"
 priv const REQUEST_LIFE: i64 = 900_000_000_000
 
-priv fn access_material(id: str) -> Option<AccessMaterial> needs { std.sys.Fs }
+fn access_material(id: str) -> Option<AccessMaterial> needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed } {
     if !valid_adapter_id(id) { return .None }
     let installed = registered_bytes(id)?
@@ -92,11 +94,11 @@ priv fn requested_actions(p: AccessRequest, raw: str) -> Option<Adapter> {
     .Some(move a)
 }
 
-priv fn request_fresh(p: AccessRequest, now: i64) -> bool {
+fn request_fresh(p: AccessRequest, now: i64) -> bool {
     p.created_ns >= 0 && p.created_ns <= now && now - p.created_ns < REQUEST_LIFE
 }
 
-priv fn pending(id: str) -> Option<AccessRequest> needs { std.sys.Fs } {
+fn pending(id: str) -> Option<AccessRequest> needs { std.sys.Fs } {
     if !usb_hex(id,64) { return .None }
     let raw = sdk_read("$ACCESS_ROOT/$id.json",8192)
     if raw.is_empty() || registry_digest(raw) != id { return .None }
@@ -118,10 +120,10 @@ priv fn room_for_request(now: i64) -> bool needs { std.sys.Fs } fails { std.sys.
     count < 64
 }
 
-fn request_access(req: Request) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+fn request_access_as(req: Request, agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     if req.target.is_empty() || req.target.len()>256 || !valid_adapter_id(req.input) ||
         req.capability.is_empty() || req.capability.len()>4095 || req.expected.len()>6 {
-        return "Error: supply a selector in target, adapter ID in input and explicit capabilities"
+        return "Error: supply an investigation ID in target, adapter ID in input and explicit capabilities"
     }
     let .Some(m) = access_material(req.input)? else {
         return "Error: missing or unready adapter. Use workflow, complete offline tests, record and attest every action."
@@ -130,10 +132,19 @@ fn request_access(req: Request) -> str needs { std.sys.Fs, std.sys.Clock } fails
     let p = AccessRequest {adapter:req.input.clone(),endpoint:req.target.clone(),
         only:req.capability.clone(),baud:req.expected.clone(),source:m.source.clone(),
         manifest_sha256:registry_digest(m.raw),evidence_sha256:registry_digest(m.evidence),created_ns:now}
-    if requested_actions(p,m.raw).is_none() { return "Error: invalid capability selection, endpoint or serial rate" }
     if !sdk_dir(".local",true) || !sdk_dir(ACCESS_ROOT,true) { return "Error: cannot prepare request directory" }
     let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
     defer lock.release()
+    if usb_hex(req.target,64) {
+        let .Some(s) = active_study(req.target,agent) else { return "Error: expired or unknown investigation" }
+        if !s.permitted || !s.completed || s.subject.adapter!=p.adapter || s.subject.manifest!=p.manifest_sha256 {
+            return "Error: complete the investigation for this exact adapter first"
+        }
+        p.endpoint=s.subject.endpoint.clone()
+        p.investigation=req.target.clone()
+        p.agent=s.subject.agent.clone()
+    } else if agent!=OWNER && !agent.is_empty() { return "Error: supply a completed investigation ID as target" }
+    if requested_actions(p,m.raw).is_none() { return "Error: invalid capability selection, endpoint or serial rate" }
     if !room_for_request(now)? { return "Error: request queue is full" }
     let raw = std.json.encode(p)
     let id = registry_digest(raw)
@@ -166,8 +177,8 @@ priv fn wire_previews(selected: Adapter) -> Vec<WirePreview> {
 
 fn owner_request(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let cmd = args[0]
-    if (cmd=="allow" && (args.len()!=3 || !valid_adapter_id(args[2]))) ||
-        (cmd!="allow" && args.len()!=2) { return "Error: review ID | allow ID NAME | deny ID" }
+    if (cmd=="allow" && ((args.len()!=3 && !(args.len()==5 && args[3]=="--only")) || !valid_adapter_id(args[2]))) ||
+        (cmd!="allow" && args.len()!=2) { return "Error: review ID | allow ID NAME [--only IDS] | deny ID" }
     if !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: no pending requests" }
     let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
     defer lock.release()
@@ -175,20 +186,31 @@ fn owner_request(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fail
     let .Some(p) = pending(id) else { return "Error: missing, changed or consumed request" }
     let path = "$ACCESS_ROOT/$id.json"
     if cmd=="deny" {
+        record_decision(p,"")?
         std.sys.Fs.remove(path)?
         return "{\"denied\":\"$id\"}"
     }
     if !request_fresh(p,std.sys.Clock.wall().ns) { return "Error: expired access request" }
+    if !linked_request_active(p) { return "Error: investigation ended or expired" }
     let .Some(m) = access_material(p.adapter)? else { return "Error: adapter or evidence unavailable" }
     if m.source!=p.source || registry_digest(m.raw)!=p.manifest_sha256 || registry_digest(m.evidence)!=p.evidence_sha256 {
         return "Error: adapter or evidence changed. Request a fresh review."
     }
     let .Some(selected) = requested_actions(p,m.raw) else { return "Error: invalid request" }
     if cmd=="review" {
-        let details = "{\"request_id\":\"$id\",\"request\":${std.json.encode(p)},\"grant_seconds\":3600,\"requested_actions\":${std.json.encode(selected.actions)},\"stream_requests\":${std.json.encode(wire_previews(selected))},\"full_manifest\":${m.raw},\"offline_evidence\":${m.evidence},\"live_verified\":false,\"decision\":\"Check the physical endpoint, effects and source claims independently. Only the selected actions will be granted. Use allow $id NAME or deny $id.\"}"
+        let effects = implemented_rows(selected,[],[],[],false)
+        let details = "{\"request_id\":\"$id\",\"request\":${std.json.encode(p)},\"grant_seconds\":3600,\"action_details\":${std.json.encode(effects)},\"requested_actions\":${std.json.encode(selected.actions)},\"stream_requests\":${std.json.encode(wire_previews(selected))},\"full_manifest\":${m.raw},\"offline_evidence\":${m.evidence},\"live_verified\":false,\"decision\":\"Check the physical endpoint, effects and source claims independently. Only the selected actions will be granted. Use allow $id NAME [--only IDS] or deny $id.\"}"
         return std.json.format_pretty(details) ?? details.clone()
     }
     if cmd!="allow" { return "Error: unsupported owner action" }
+    let approved = p.only.clone()
+    if args.len()==5 {
+        let subset = args[4].split(",")
+        if args[4].is_empty() || args[4].len()>4095 || subset.is_empty() || !restrict_actions(mut selected,subset) {
+            return "Error: choose a nonempty subset of the requested capabilities"
+        }
+        approved=args[4].clone()
+    }
     let name = args[2]
     if resolve_connection("@$name")?.is_some() { return "Error: choose an unused connection name" }
     // Consume exactly once before any install or grant. A failed attempt cannot
@@ -201,8 +223,9 @@ fn owner_request(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fail
     let grant: Vec<str> = ["connect",name.clone(),p.adapter.clone(),p.endpoint.clone()]
     if !p.baud.is_empty() { grant.push(p.baud.clone()) }
     grant.push("--only")
-    grant.push(p.only.clone())
-    let reply = connect_pinned(grant,p.manifest_sha256)?
+    grant.push(approved.clone())
+    record_decision(p,approved)?
+    let reply = connect_pinned(grant,p.manifest_sha256,p.agent,p.investigation)?
     if reply.starts_with("Error:") { return move reply }
-    "{\"stage\":\"approved\",\"target\":\"@$name\",\"adapter\":\"${p.adapter}\",\"only\":\"${p.only}\",\"live_verified\":false}"
+    "{\"stage\":\"approved\",\"target\":\"@$name\",\"adapter\":\"${p.adapter}\",\"only\":\"$approved\",\"live_verified\":false}"
 }

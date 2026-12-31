@@ -1,0 +1,124 @@
+namespace bloodlink
+
+priv fn map_adapter(id: str, transport: str, actions: Vec<Operation>) -> Adapter {
+    Adapter {schema:2,id:id.clone(),name:"Example",transport:transport.clone(),version:"1.0.0",actions:actions.clone()}
+}
+
+priv fn map_note(id: str, status: str, source: str) -> Finding {
+    Finding {id:id.clone(),status:status.clone(),detail:"Review the optional sensor.",source:source.clone()}
+}
+
+test "capability map separates Mentra inspection, telemetry, model notes and owner choices" {
+    let a = map_adapter("mentra-live","ble",[
+        Operation {id:"battery.read",op:"ble.battery",value:""},
+        Operation {id:"status.read",op:"ble.status",value:""},
+        Operation {id:"device.inspect",op:"ble.inspect",value:""},
+    ])
+    assert reserved_finding(a,"device.inspect") && reserved_finding(a,"camera.capture")
+    assert !reserved_finding(a,"sensor.read")
+    let selected = a.clone()
+    assert restrict_actions(mut selected,["battery.read"])
+    let review = implemented_rows(selected,[],[],[],false)
+    assert review.len()==1 && review[0].id=="battery.read"
+    let report = capability_rows(a,[],[],[],[],true)
+    assert report.len() == 8
+    assert report[0].status == "available" && report[0].permission == "ungranted"
+    assert report[1].status == "available" && report[1].detail.contains("charging")
+    assert report[2].status == "verified" && report[2].permission == "investigation_only"
+    for i in 3..report.len() {
+        assert report[i].permission == "unavailable" && report[i].source.starts_with("https://")
+        assert report[i].status == "buildable" || report[i].status == "unsupported"
+    }
+    assert report[3].id == "camera.capture" && report[3].detail.contains("receiver")
+    assert report[4].id == "microphone.stream" && report[4].detail.contains("consent")
+    assert report[5].id == "button.events" && report[6].id == "battery.monitor"
+    assert report[7].id == "display.show" && report[7].status == "unsupported"
+    let granted = capability_rows(a,[],["battery.read","device.inspect"],[],[],true)
+    assert granted[0].status == "available" && granted[0].permission == "allowed"
+    assert granted[1].status == "restricted" && granted[1].permission == "restricted"
+    assert granted[2].status == "verified" && granted[2].permission == "allowed"
+    let used = capability_rows(a,[],["battery.read"],["battery.read","status.read"],[],true)
+    assert used[0].status == "verified" && used[0].evidence.contains("telemetry")
+    assert used[1].status == "restricted" && used[2].status == "restricted"
+    let refused = capability_rows(a,[],[],[],["status.read"],false)
+    assert refused[1].status == "restricted" && refused[2].status == "available"
+}
+
+test "capability map verifies only the exact built-in inspection operation" {
+    let usb = map_adapter("linux-usb","usb",[
+        Operation {id:"device.inspect",op:"usb.describe",value:""},
+        Operation {id:"other.read",op:"usb.describe",value:""},
+        Operation {id:"product.read",op:"usb.field",value:"product"},
+    ])
+    let report = capability_rows(usb,[],[],[],[],true)
+    assert report.len() == 3 && report[0].status == "verified"
+    assert report[1].status == "available" && report[2].status == "available"
+    assert report[2].detail.contains("product")
+    let proxy = map_adapter("proxy","network",[Operation {id:"device.inspect",op:"bridge.call",value:""}])
+    let untouched = capability_rows(proxy,[],[],["device.inspect"],[],true)
+    assert untouched[0].status == "available" && untouched[0].permission == "ungranted"
+    let response = capability_rows(proxy,[],["device.inspect"],["device.inspect"],[],false)
+    assert response[0].status == "verified" && response[0].evidence.contains("bridge replied")
+    assert response[0].detail.contains("may change") && response[0].evidence.contains("identity")
+    let offline = map_adapter("mock","serial",[Operation {id:"device.inspect",op:"literal",value:"ok"}])
+    assert capability_rows(offline,[],["device.inspect"],["device.inspect"],[],true).is_empty()
+}
+
+test "capability map distinguishes passive reads, commands and transport-only evidence" {
+    let a = map_adapter("instrument","serial",[
+        Operation {id:"line.get",op:"line.read",value:""},
+        Operation {id:"line.ask",op:"line.request",value:"PRIVATE_CMD"},
+        Operation {id:"sample.lines",op:"line.stream",value:"3"},
+        Operation {id:"sample.bytes",op:"binary.read",value:"10"},
+        Operation {id:"sample.ask",op:"binary.request",value:"a500ff:4"},
+    ])
+    let report = capability_rows(a,[],["line.get"],["line.get"],[],false)
+    assert report.len() == 5 && report[0].status == "verified"
+    assert report[0].evidence.contains("transport") && report[0].evidence.contains("identity")
+    assert report[1].detail.contains("may change") && report[2].detail.contains("3 lines")
+    assert report[3].detail.contains("10 bytes") && report[4].detail.contains("4 bytes")
+    let raw = std.json.encode(report)
+    assert !raw.contains("PRIVATE_CMD") && !raw.contains("a500ff")
+}
+
+test "capability map cannot upgrade a finding, replace an action or override model evidence" {
+    let source = "https://example.org/device#sensor"
+    let findings: Vec<Finding> = [map_note("battery.read","unsupported",source),map_note("camera.capture","unsupported",source),
+        map_note("extra.read","buildable",source),map_note("extra.read","investigating",""),
+        map_note("fake","verified",source)]
+    let a = map_adapter("mentra-live","ble",[Operation {id:"battery.read",op:"ble.battery",value:""}])
+    let report = capability_rows(a,findings,["battery.read","extra.read"],["extra.read"],[],false)
+    assert report.len() == 7 && report[0].status == "available"
+    assert report[1].status == "buildable" && report[1].source != source
+    assert report[6].id == "extra.read" && report[6].status == "buildable"
+    assert report[6].permission == "unavailable" && report[6].source == source
+    let unknown = map_adapter("","serial",[])
+    let pending = capability_rows(unknown,[map_note("sensor","investigating","")],[],[],[],false)
+    assert pending.len() == 1 && pending[0].status == "investigating" && pending[0].permission == "unavailable"
+}
+
+test "capability map validates finding claims, bounded text and HTTPS citations" {
+    let source = "https://docs.example.org/manual?revision=3#status"
+    assert valid_finding(map_note("sensor.read","buildable",source))
+    assert valid_finding(map_note("sensor.read","unsupported",source))
+    assert valid_finding(map_note("sensor.read","investigating",""))
+    assert !valid_finding(map_note("sensor.read","unsupported",""))
+    for status in ["verified","available","restricted","allowed",""] {
+        assert !valid_finding(map_note("sensor.read",status,source))
+    }
+    for id in ["","a..b","../sensor","@other","SENSOR","read\n"] {
+        assert !valid_finding(map_note(id,"buildable",source))
+    }
+    for url in ["","http://example.org","https://","https:///x","https://a..com","https://user@example.org",
+                "https://bad host.example.org","https://example.org\n","https://host\\file","https://127.0.0.1"] {
+        assert !valid_finding(map_note("sensor","buildable",url))
+    }
+    let long = "a"
+    for _ in 0..10 { long = "${long}${long}" }
+    assert !valid_finding(map_note("sensor","investigating","https://example.org/$long"))
+    for detail in [" ","line\nbreak","bad\ttext",long.clone()] {
+        assert !valid_finding(Finding {id:"sensor",status:"investigating",detail:detail.clone(),source:""})
+    }
+    let raw = r#"{"id":"x","status":"investigating","detail":"x","source":"","permission":"allowed"}"#
+    assert (try std.json.decode<Finding>(raw)).is_err()
+}

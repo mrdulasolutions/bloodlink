@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 preview
+
+- Give each development client its own profile with `mcp --agent LABEL`. Bare MCP continues to see unlabeled grants.
+- Review limited investigation requests in the Mac app or CLI. See observations, supported actions and proposed development separately.
+- Choose a subset of requested actions, review live evidence and revoke existing grants independently. Ask for a build plan without granting access.
+- Exercise both approvals, profile isolation, evidence and revocation against a local simulated device.
 
 - Complete adapter development through MCP with local matching, catalog review, fixture replay, command previews, source records and offline evidence.
 - Add single-use owner requests for a specific endpoint, adapter and capability list. Only local commands can approve or reject access.

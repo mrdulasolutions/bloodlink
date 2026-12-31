@@ -1,10 +1,14 @@
 namespace bloodlink
 
+// Invalid as a client label. Only local CLI calls and owner-selected @aliases
+// get this view. A bare MCP server uses the empty (legacy) profile.
+const OWNER: str = "@owner"
+
 fn agent_actions(scoped: bool) -> Vec<str> {
     let names: Vec<str> = ["connections","capabilities","invoke","verify","session","inspect","profile"]
     if !scoped {
         for key in ["add","add_offline","research","discover","onboard","draft","adapter_spec","draft_test","draft_encode",
-            "draft_record","draft_attest","catalog_review","request_access","devices","registry","workflow","loop","demo"] {
+            "investigate","probe","report","finding","draft_record","draft_attest","catalog_review","request_access","devices","registry","workflow","loop","demo"] {
             names.push(key.clone())
         }
     }
@@ -14,27 +18,34 @@ fn agent_actions(scoped: bool) -> Vec<str> {
 fn allowed(action: str) -> bool { agent_actions(false).contains(action) }
 
 fn execute(req:Request)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Clock,http.Client} {
+    execute_as(req,OWNER)
+}
+
+fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Clock,http.Client} {
     if !allowed(req.action) {return "Error: unknown or local-only action"}
+    if req.action=="investigate" || req.action=="probe" || req.action=="report" || req.action=="finding" {
+        return investigation_call(req,agent) ?? "Error: investigation unavailable"
+    }
     if req.action=="catalog_review" {
         if !valid_adapter_id(req.target) { return "Error: provide a catalog adapter ID" }
         return registry_command(["review",req.target.clone()]) ?? "Error: cannot inspect catalog"
     }
     if req.action=="adapter_spec" { return adapter_spec() }
     if req.action.starts_with("draft_") { return agent_draft(req) }
-    if req.action=="request_access" { return request_access(req) ?? "Error: could not create a local request" }
+    if req.action=="request_access" { return request_access_as(req,agent) ?? "Error: could not create a local request" }
     if req.action=="research" || req.action=="add" || req.action=="add_offline" {
-        return chat_device(req) ?? "Error: discovery failed. Use research with the public model for online sources."
+        return chat_device_as(req,agent) ?? "Error: discovery failed. Use research with the public model for online sources."
     }
-    if req.action=="discover" { return discover(req.target) ?? "Error: discovery failed" }
-    if req.action=="onboard" { return onboard(req.target,req.capability) ?? "Error: could not prepare onboarding" }
+    if req.action=="discover" { return discover_as(req.target,agent) ?? "Error: discovery failed" }
+    if req.action=="onboard" { return onboard_as(req.target,req.capability,agent) ?? "Error: could not prepare onboarding" }
     if req.action=="draft" { return propose_draft(req.target,req.input,req.expected) }
-    let reply: std.Option<str> = try perform(req)
+    let reply: std.Option<str> = try perform_as(req,agent)
     reply ?? "Error: check device access, profile and local catalog files"
 }
 
 fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.5 | A device runtime for agents
+        return r#"BloodLink 0.6 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
   add_offline "PUBLIC MODEL" [SELECTOR]     Match locally without an online search
@@ -47,9 +58,14 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   draft_encode ID ACTION [INPUT]            Preview outbound bytes offline
   draft_record ID ACTION HTTPS_URL FINDING  Record a public source for an agent draft
   draft_attest ID ACTION SUMMARY            Rerun offline tests and save limitations
-  request_access SELECTOR ADAPTER IDS [BAUD] Request selected capabilities for review
+  investigate SELECTOR [ADAPTER]           Ask permission for a limited inspection
+  inbox | permit ID | end ID               Review or end an investigation locally
+  probe ID | report ID                     Inspect once or view evidence and grants
+  finding ID CAPABILITY STATUS JSON        Record public research with detail and source
+  build_plan ID CAPABILITY                 Request development without live permission
+  request_access ID ADAPTER IDS [BAUD]     Propose specific actions after inspection
   review REQUEST_ID | deny REQUEST_ID       Inspect or reject an agent request locally
-  allow REQUEST_ID NAME                     Install if needed and grant reviewed access
+  allow REQUEST_ID NAME [--only IDS]       Grant all or some of the requested actions
   connections                               List approved @targets and capabilities
   connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]  Grant access for one hour
   revoke [@NAME]                            End one connection or all grants
@@ -66,16 +82,16 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   sdk --help | registry --help              Develop or distribute adapters
   search [TERM] | install ID_OR_FILE [SHA256]
   update | publish FILE [--submit]          Sync or contribute via GitHub
-  doctor | --version | mcp [@NAME ...]
+  doctor | --version | mcp [--agent LABEL | @NAME ...]
 Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.5.0"}
+    if cmd=="--version" {return "BloodLink 0.6.0"}
     if cmd=="doctor" {
         let drivers: Vec<str> = ["serial","tcp","bridge"]
         if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
         if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live") }
-        return "{\"version\":\"0.5.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+        return "{\"version\":\"0.6.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
     }
     if cmd=="connect" && args.len()==2 && args[1]=="--help" {
         return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
@@ -91,9 +107,14 @@ Example for the simulated lamp, replacing PORT with the number printed by lamp-s
   bloodlink mcp @monitor
   bloodlink revoke @monitor"#
     }
+    if cmd=="inbox" || cmd=="permit" || cmd=="end" || cmd=="build_plan" { return owner_study(args)? }
+    if cmd=="investigate" {
+        if args.len()!=2 && args.len()!=3 { return "Error: investigate SELECTOR [ADAPTER]" }
+        return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args.get_cloned(2) ?? ""})
+    }
     if cmd=="review" || cmd=="allow" || cmd=="deny" { return owner_request(args)? }
     if cmd=="request_access" {
-        if args.len()!=4 && args.len()!=5 { return "Error: request_access SELECTOR ADAPTER IDS [BAUD]" }
+        if args.len()!=4 && args.len()!=5 { return "Error: request_access ID ADAPTER IDS [BAUD]" }
         return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args[2].clone(),capability:args[3].clone(),expected:args.get_cloned(4) ?? ""})
     }
     if cmd=="connect" {return connect_device(args)?}
@@ -135,5 +156,5 @@ pub fn main()->u8 fails {std.sys.IoError} {
 }
 
 test "only the local CLI can change permissions and install adapters" {
-    for s in ["connect","approve","revoke","review","allow","deny","publish","install","update","sdk","shell","activity","permissions","mentra","status"] {assert !allowed(s)}
+    for s in ["connect","approve","revoke","review","allow","deny","publish","install","update","sdk","shell","activity","permissions","permit","end","inbox","build_plan","mentra","status"] {assert !allowed(s)}
 }

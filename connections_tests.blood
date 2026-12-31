@@ -8,14 +8,14 @@ test "owner selects independent connections and pins the approved adapter" {
         assert connect_device(args)?.contains("@room")
         assert connect_device(args)?.starts_with("Error:")
         assert connect_device(["connect","bench","meter","tcp:127.0.0.1:9001"])?.contains("@bench")
-        assert connections()?.contains("@room") && connections()?.contains("@bench")
-        assert !connections()?.contains("127.0.0.1")
+        assert connections(OWNER)?.contains("@room") && connections(OWNER)?.contains("@bench")
+        assert !connections(OWNER)?.contains("127.0.0.1")
         assert revoke_connection("@room")?.contains("@room")
         assert resolve_connection("@room")?.is_none() && resolve_connection("@bench")?.is_some()
         let changed = data.replace("READ?","WRITE")
         std.sys.write_text(".local/registry/meter.json",changed)?
         std.sys.write_text(".local/registry/meter.sha256",registry_digest(changed))?
-        assert connections()? == "[]"
+        assert connections(OWNER)? == "[]"
         assert resolve_connection("@bench")?.is_none()
         std.sys.write_text(".local/registry/meter.json",data)?
         std.sys.write_text(".local/registry/meter.sha256",registry_digest(data))?

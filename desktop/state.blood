@@ -5,7 +5,7 @@ struct Action { id: str, op: str, value: str }
 @derive(std.Json)
 struct Adapter { id: str, name: str, transport: str, version: str, actions: Vec<Action> }
 @derive(std.Json)
-struct Grant { target: str, adapter: str, transport: str, capabilities: Vec<str>, expires: i64 }
+struct Grant { target: str, adapter: str, transport: str, capabilities: Vec<str>, expires: i64, agent: str = "" }
 @derive(std.Json)
 struct Entry { target: str, adapter: str, capability: str, observed_at: i64, evidence: str }
 @derive(std.Json)
@@ -16,12 +16,14 @@ struct Device { target: str, model: str, transport: str, candidates: Vec<Candida
 struct Discovery { devices: Vec<Device> }
 
 @derive(Copy, Eq)
-enum Page { Connections, Pair, Adapters, Agents, Activity }
+enum Page { Connections, Requests, Pair, Adapters, Agents, Activity }
 
 struct State {
     root: str = ""
     page: Page = .Connections
     grants: Vec<Grant> = []
+    inbox: Vec<InboxItem> = []
+    pane: RequestPane = RequestPane {}
     adapters: Vec<Adapter> = []
     catalog: Vec<Adapter> = []
     filter: str = ""
@@ -35,6 +37,7 @@ struct State {
     selected: str = ""
     only: Vec<str> = []
     targets: Vec<str> = []
+    agent: str = ""
     scanning: bool = false
     copy: bool = false
     note: str = ""
@@ -43,13 +46,28 @@ struct State {
 
 enum Msg {
     Go(Page), Reload, Tick, Scan, Name(str), Endpoint(str), Baud(str), Use(u64),
-    Pick(str), Toggle(str), Filter(str), Install(str), GrantAccess, Revoke(str), Confirm, Share(str), Target(str), Copy
+    Pick(str), Toggle(str), Filter(str), Install(str), GrantAccess, Revoke(str), Confirm,
+    Share(str), Target(str), Agent(str), Copy, Request(RequestEvent)
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len()>63 || name=="index" || name.byte(0)<97 || name.byte(0)>122 { return false }
+    for c in name.chars() {
+        if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==45) { return false }
+    }
+    true
 }
 
 fn config(s: State) -> str {
-    if s.targets.is_empty() { return "" }
     let args: Vec<str> = ["mcp"]
-    for t in s.targets { args.push(t.clone()) }
+    if !s.agent.is_empty() {
+        if !valid_name(s.agent) || !s.targets.is_empty() { return "" }
+        args.push("--agent")
+        args.push(s.agent.clone())
+    } else {
+        if s.targets.is_empty() { return "" }
+        for t in s.targets { args.push(t.clone()) }
+    }
     let exe = std.json.encode("${s.root}/bloodlink")
     let cwd = std.json.encode(s.root)
     "{\"mcpServers\":{\"bloodlink\":{\"command\":$exe,\"args\":${std.json.encode(args)},\"cwd\":$cwd}}}"
@@ -69,6 +87,7 @@ fn report(mut s: State, message: str, failed: bool) {
 
 fn read_grants(mut s: State) needs { std.sys.Process, std.sys.Clock } {
     s.now = std.sys.Clock.wall().ns / 1000000000
+    read_inbox(mut s)
     let json = cli(s.root,["connections"])
     let .Ok(items) = try std.json.decode<Vec<Grant>>(json) else {
         s.grants = []
@@ -215,7 +234,7 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Clock } {
     if !(msg is .Confirm) { s.revoking = "" }
     match move msg {
         .Tick => ()
-        .Go(p) => { s.page = p; read_grants(mut s) }
+        .Go(p) => { s.page = p; s.pane = RequestPane {}; read_grants(mut s) }
         .Reload => refresh(mut s)
         .Scan => { s.page = .Pair; s.scanning = true }
         .Name(n) => s.name = move n
@@ -243,13 +262,15 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Clock } {
             s.revoking = ""
             read_grants(mut s)
         }
-        .Share(target) => { s.targets = [move target]; s.page = .Agents }
-        .Target(target) => toggle(mut s.targets,target)
+        .Share(target) => { s.agent = ""; s.targets = [move target]; s.page = .Agents }
+        .Target(target) => { s.agent = ""; toggle(mut s.targets,target) }
+        .Agent(n) => { s.targets = []; s.agent = move n }
+        .Request(e) => handle_request(mut s,move e)
         .Copy => {
             let count = s.targets.len()
             read_grants(mut s)
-            if count == 0 || count != s.targets.len() {
-                report(mut s,"Select a current connection to copy an agent configuration.",true)
+            if config(s).is_empty() || count != s.targets.len() {
+                report(mut s,"Enter a valid agent label or select active connections first.",true)
             } else { s.copy = true }
         }
     }

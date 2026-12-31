@@ -17,6 +17,7 @@ struct ProtocolPlan {
     key: str
     adapter: str
     steps: Vec<PreparedStep>
+    record: bool = false
 }
 
 fn prepare_step(op: Operation, input: str) -> Option<PreparedStep> {
@@ -36,12 +37,13 @@ fn prepare_protocol(target: str, route: Route, raw: str) -> Option<ProtocolPlan>
         let .Some(step) = prepare_step(route.adapter.actions[i],call.input) else { return .None }
         steps.push(move step)
     }
-    .Some(ProtocolPlan { target: target.clone(), key: route.profile_key.clone(), adapter: route.adapter.id.clone(), steps: move steps })
+    .Some(ProtocolPlan { target: target.clone(), key: route.profile_key.clone(), adapter: route.adapter.id.clone(), record:!route.investigation.is_empty(), steps: move steps })
 }
 
-fn protocol_session(target: str, steps: str) -> str
+fn protocol_session_as(target: str, steps: str, agent: str) -> str
     needs { std.sys.Fs, SerialPort, std.os.Libc, std.sys.Net, std.sys.Clock } {
     let .Some(route) = resolve_connection(target) ?? .None else { return "Error: missing, expired or changed connection" }
+    if agent!=OWNER && route.agent!=agent { return "Error: connection unavailable for this agent" }
     let .Some(plan) = prepare_protocol(target,route,steps) else {
         return "Error: expected 1 to 16 authorized serial or TCP capability calls with valid input"
     }
@@ -111,6 +113,7 @@ fn protocol_run(port: std.os.Fd, tcp: bool, plan: ProtocolPlan) -> str
         if !protocol_authorized(plan) { return "Error: connection changed or revoked during step $index" }
         let evidence = if step.action.op == "bridge.call" { "bridge_reply" } else { "transport_reply" }
         log_activity(plan.target,plan.adapter,step.action.id,evidence,epoch())
+        if plan.record { note_success(plan.key,step.action.id,evidence) }
         results.push("{\"capability\":\"${step.action.id}\",\"op\":\"${step.action.op}\",\"evidence\":\"$evidence\",\"value\":$value}")
     }
     let transport = if tcp { "network" } else { "serial" }

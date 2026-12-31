@@ -39,6 +39,7 @@ jobs:
       - run: blood run tests/acceptance.blood
       - run: blood run tests/protocol.blood
       - run: blood run tests/onboarding.blood
+      - run: blood run tests/investigation.blood
       - name: Build and test the macOS app
         if: runner.os == 'macOS'
         working-directory: desktop

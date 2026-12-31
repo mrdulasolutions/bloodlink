@@ -4,6 +4,12 @@ This example illustrates [the same research workflow](onboarding.md) used for ot
 
 Run `./bloodlink research "Mentra Live"` for public sources without scanning nearby devices. Compare [Mentra's supported SDK paths](https://mentrahelp.zendesk.com/hc/en-us/articles/47582365021588-Can-I-access-the-SDK-for-development-or-integration), the [Bluetooth SDK repository](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit) and the [LIVE01 manual](https://fccid.io/2BT6G-LIVE01/User-Manual/User-Manual-8978324). The [wire protocol notes](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/mentra-live-ble-wire-protocol.md) describe firmware-dependent K900 length encoding. Check the actual firmware before drawing conclusions about a desktop driver.
 
+## Connect from chat
+
+Start a [named development client](onboarding.md#ask-to-investigate) and ask it to connect your glasses. A matching advertisement is a candidate. The owner can authorize service discovery in **Requests**. A successful inspection shows the service and characteristics below. Select only the actions you want the agent to use, review their effects and approve them under a local alias.
+
+The report links [camera](https://docs.mentraglass.com/bluetooth-sdk/camera-streaming), [audio](https://docs.mentraglass.com/bluetooth-sdk/audio) and [event](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/api-reference.md#react-native-events) documentation as development leads. Check [host support](https://docs.mentraglass.com/bluetooth-sdk/macos), firmware and privacy controls before implementing a driver. These capabilities cannot be granted in this adapter. The [model comparison](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/hardware-integration.md#model-differences) lists no built-in display for Live.
+
 ## Run against one device
 
 Use a computer with Bluetooth enabled. Check for a powered controller, switch on the glasses, and disconnect other applications using them. In the [runtime](../README.md) checkout, run `./bloodlink devices` and select your own glasses from the BLE list. A scan can include cached BlueZ entries. Only a successful live request establishes that a peer is reachable.

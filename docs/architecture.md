@@ -6,6 +6,14 @@ One typed request crosses the CLI or MCP boundary. The local CLI additionally ow
 flowchart TD
   CLI --> Request
   MCP --> Request
+  Request --> Investigation
+  CLI --> Consent
+  Consent --> Investigation
+  Investigation --> Report
+  Report --> Agent
+  Agent --> Proposal
+  Proposal --> Review
+  Review --> Permission
   Request --> Resolver
   Registry --> Resolver
   Resolver --> Evaluator
@@ -29,6 +37,8 @@ flowchart TD
 | Module | Contract |
 |---|---|
 | [CLI](../main.blood) and [MCP](../mcp_server.blood) | Explicit agent action list. Owner commands stay local and scoped servers check each requested name |
+| [Investigation](../investigation.blood) and [inbox](../inbox.blood) | Pin the device and client, check permission, cache the inspection and queue owner decisions |
+| [Capability map](../capability_map.blood) | Combine declared operations, successful replies, owner restrictions and source-linked research without creating grants |
 | [Core](../core.blood) | Resolve targets, check grants, route operations, label evidence and save per-target observations |
 | [Connections](../connections.blood) | Bind local endpoints to a manifest digest, selected capabilities and a one-hour expiry |
 | [Streams](../stream.blood) and [sessions](../protocol.blood) | Exchange bounded frames over a serial port or TCP socket |

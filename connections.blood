@@ -10,8 +10,11 @@ struct Connection {
     digest: str
     endpoint: str
     baud: u64
+    issued_ns: i64 = 0
     only: Vec<str>
     expires: i64
+    agent: str = ""
+    investigation: str = ""
 }
 
 struct Route {
@@ -20,6 +23,8 @@ struct Route {
     baud: u64
     profile_key: str
     expires: i64
+    agent: str = ""
+    investigation: str = ""
 }
 
 fn connection_name(target: str) -> bool {
@@ -62,10 +67,10 @@ fn restrict_actions(mut adapter: Adapter, only: Vec<str>) -> bool {
 }
 
 fn connect_device(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    connect_pinned(args,"")?
+    connect_pinned(args,"","","")?
 }
 
-fn connect_pinned(args: Vec<str>, pin: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+fn connect_pinned(args: Vec<str>, pin: str, agent: str, investigation: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let restricted = args.len() >= 6 && args[args.len()-2] == "--only"
     let count = if restricted { args.len()-2 } else { args.len() }
     if count < 4 || count > 5 || !valid_adapter_id(args[1]) {
@@ -91,7 +96,8 @@ fn connect_pinned(args: Vec<str>, pin: str) -> str needs { std.sys.Fs, std.sys.C
     let path = ".local/connections/$target.json"
     if std.sys.Fs.exists(path)? && resolve_connection(target)?.is_some() { return "Error: revoke the existing connection first" }
     let c = Connection { target: target.clone(), adapter: a.id.clone(), digest: registry_digest(raw),
-        endpoint: endpoint.clone(), baud, only: move only, expires: epoch()+3600 }
+        endpoint: endpoint.clone(), baud, only: move only, expires: epoch()+3600,
+        issued_ns:std.sys.Clock.wall().ns, agent:agent.clone(), investigation:investigation.clone() }
     std.sys.Fs.write_atomic(path,std.json.encode(c))?
     std.json.encode(c)
 }
@@ -106,7 +112,7 @@ fn resolve_connection(target: str) -> Option<Route> needs { std.sys.Fs, std.sys.
     let .Some(a) = parse_adapter(manifest) else { return .None }
     if a.id != c.adapter || !restrict_actions(mut a,c.only) || !endpoint_matches(a,c.endpoint,c.baud) { return .None }
     .Some(Route { adapter: move a, endpoint: move c.endpoint, baud: c.baud,
-        profile_key: registry_digest(raw), expires: c.expires })
+        profile_key: registry_digest(raw), expires: c.expires, agent:move c.agent, investigation:move c.investigation })
 }
 
 fn connection_targets() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -125,23 +131,29 @@ fn connection_targets() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError
 @derive(std.Json)
 struct Available {
     target: str
+    agent: str = ""
     adapter: str
     transport: str
     capabilities: Vec<str>
     expires: i64
 }
 
-fn connections() -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    connections_for(connection_targets()?)?
+fn connections(agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    agent_connections(connection_targets()?,agent)?
 }
 
 fn connections_for(targets: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    agent_connections(targets,OWNER)?
+}
+
+fn agent_connections(targets: Vec<str>, agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let result = Vec.new<Available>()
     for target in targets {
         let .Some(route) = resolve_connection(target)? else { continue }
+        if agent!=OWNER && route.agent!=agent { continue }
         let ids = Vec.new<str>()
         for action in route.adapter.actions { ids.push(action.id.clone()) }
-        result.push(Available { target: target.clone(), adapter: route.adapter.id.clone(),
+        result.push(Available { target: target.clone(), agent:route.agent.clone(), adapter: route.adapter.id.clone(),
             transport: route.adapter.transport.clone(), capabilities: move ids, expires: route.expires })
     }
     std.json.encode(result)

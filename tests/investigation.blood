@@ -1,0 +1,270 @@
+// Run every request through the built app in a fresh workspace. The TCP peer
+// accepts one independently checked read per run, after both owner decisions.
+namespace investigationcheck
+
+struct Harness {
+    exe: str
+    dir: str
+    listener: std.os.Fd
+}
+
+struct Failure { reason: str }
+
+fn expect(ok: bool, reason: str) fails { Failure } {
+    if !ok { fail Failure { reason: reason.clone() } }
+}
+
+fn command(h: Harness, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(h.exe)
+    cmd.cwd = h.dir.clone()
+    cmd.env = .Some(["PATH=/nonexistent","HOME=${h.dir}"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10_000_000_000
+    cmd
+}
+
+fn idle(h: Harness, stage: str) needs { std.sys.Net } fails { Failure } {
+    if (try std.sys.Net.accept_nonblocking(h.listener)) is .Ok(peer) {
+        std.sys.Net.close_quiet(move peer)
+        fail Failure { reason:"unexpected device access during $stage" }
+    }
+}
+
+fn owner(h: Harness, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Net }
+    fails { std.sys.IoError, Failure } {
+    let out = std.sys.Process.run_status(command(h,args))?
+    expect(out.status == .Code { code:0 }, "owner ${args[0]}: ${out.stderr}")?
+    idle(h,args[0])?
+    out.stdout.trim()
+}
+
+fn lamp(h: Harness) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let .Ok(peer) = try std.sys.Net.accept_nonblocking(h.listener) else {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let request = "{\"capability\":\"brightness.read\",\"input\":\"\"}\n"
+        let data = std.bytes.Bytes.new()
+        while data.len()<request.len() && std.sys.Clock.now()<deadline {
+            let n = std.sys.Net.recv_upto(peer,mut data,512) ?? 0
+            if n==0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        if !data.view_of().eq(request) { return false }
+        return (try std.sys.Net.send(peer,"{\"value\":\"37\"}\n")).is_ok()
+    }
+    false
+}
+
+@derive(std.Json)
+struct Call {
+    action: str
+    @std.Json(omit_empty:true) target: str = ""
+    @std.Json(omit_empty:true) capability: str = ""
+    @std.Json(omit_empty:true) input: str = ""
+    @std.Json(omit_empty:true) expected: str = ""
+}
+
+@derive(Copy)
+enum Mode { Metadata, Denied, AuthorizedRead }
+
+// Each call runs in its own process to verify persistence across client resets.
+fn tool(h: Harness, client: str, mode: Mode, call: Call) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    let args: Vec<str> = if client.is_empty() { ["mcp"] }
+        else if client.starts_with("@") { ["mcp",client.clone()] }
+        else { ["mcp","--agent",client.clone()] }
+    let messages = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"investigation","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodlink","arguments":CALL}}
+"#.replace("CALL",std.json.encode(call))
+    let child = std.sys.spawn_io(command(h,args),std.sys.SpawnOptions {
+        stdin:.Pipe, stdout:.Capture, stderr:.Capture, own_group:true, reset_sigpipe:true
+    })?
+    if (try child.write_all(messages)).is_err() {
+        child.abort()
+        fail Failure {reason:"MCP send failed"}
+    }
+    if mode is .AuthorizedRead && !lamp(h) {
+        child.abort()
+        fail Failure {reason:"expected one exact lamp read on loopback"}
+    }
+    let out = child.close()?
+    idle(h,call.action)?
+    expect(out.status==.Code {code:0},"MCP ${call.action}: ${out.stderr}")?
+    let lines = out.stdout.lines()
+    expect(lines.len()==2,"missing tool reply for ${call.action}")?
+    let rpc = std.json.Cursor.new(lines[1])
+    expect(rpc.field("id")?.as_u64()? == 2,"unexpected response ID")?
+    let result = rpc.field("result")?
+    let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+    expect(result.bool_or("isError",false)? == (mode is .Denied),"unexpected ${call.action} result for $client: $text")?
+    text.clone()
+}
+
+fn status(report: str, key: str, expected: str, permission: str) fails { std.json.Bad, Failure } {
+    let items = std.json.Cursor.new(report).field("capabilities")?
+    let matches = 0u64
+    while items.next_elem()? is .Some(item) {
+        if item.field("id")?.as_str()? != key { continue }
+        let found = item.field("status")?.as_str()?
+        expect(found == expected,"$key expected $expected, received $found")?
+        expect(item.field("permission")?.as_str()? == permission,"$key expected permission $permission")?
+        if expected == "buildable" {
+            expect(item.field("source")?.as_str()? == "https://example.org/manual" &&
+                   item.field("detail")?.as_str()?.contains("optional sensor"),"finding lost its source or detail")?
+        }
+        matches += 1
+    }
+    expect(matches==1,"expected a single $key capability")?
+}
+
+fn in_inbox(h: Harness, id: str, kind: str, agent: str) needs { std.sys.Process, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    let raw = owner(h,["inbox"])?
+    let rows = std.json.Cursor.new(raw)
+    while rows.next_elem()? is .Some(item) {
+        if item.field("id")?.as_str()? == id && item.field("kind")?.as_str()? == kind &&
+            item.field("stage")?.as_str()? == "pending" && item.field("agent")?.as_str()? == agent { return }
+    }
+    fail Failure {reason:"missing pending $kind in owner inbox"}
+}
+
+fn prepare(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net }
+    fails { std.sys.IoError, Failure } {
+    std.sys.Fs.make_dir_all("${h.dir}/catalog")?
+    for file in std.sys.Fs.list("catalog")? {
+        let path = "catalog/${file.name}"
+        std.sys.Fs.write("${h.dir}/$path",std.sys.Fs.read(path)?)?
+    }
+    let _ = owner(h,["install","lamp-bridge"])?
+}
+
+fn isolated(h: Harness, other: str, id: str) needs { std.sys.Process, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    expect(tool(h,other,.Metadata,Call {action:"connections"})?=="[]","another profile discovered the grant")?
+    let _ = tool(h,other,.Denied,Call {action:"report",target:id.clone()})?
+    let _ = tool(h,other,.Denied,Call {action:"capabilities",target:"@panel"})?
+    let _ = tool(h,other,.Denied,Call {action:"invoke",target:"@panel",capability:"brightness.read"})?
+    let _ = tool(h,other,.Denied,Call {action:"session",target:"@panel",input:r#"[{"capability":"brightness.read","input":""}]"#})?
+}
+
+fn exercise(h: Harness, agent: str) needs { std.sys.Process, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    let session = if agent.is_empty() { "@panel" } else { agent.clone() }
+    let endpoint = "tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
+    let proposal = tool(h,agent,.Metadata,Call {action:"investigate",target:endpoint.clone(),input:"lamp-bridge"})?
+    let pending = std.json.Cursor.new(proposal)
+    let id = pending.field("investigation_id")?.as_str()?
+    expect(!id.is_empty() && pending.field("stage")?.as_str()?=="pending","pending investigation")?
+    in_inbox(h,id,"investigation",agent)?
+    let probe = Call {action:"probe",target:id.clone()}
+    let access = Call {action:"request_access",target:id.clone(),input:"lamp-bridge",
+        capability:"brightness.read,brightness.set"}
+    let _ = tool(h,agent,.Denied,probe)?
+    let _ = tool(h,agent,.Denied,access)?
+    let _ = tool(h,agent,.Denied,Call {action:"permit",target:id.clone()})?
+    expect(owner(h,["connections"])?=="[]","no grant before investigation")?
+    let _ = owner(h,["permit",id.clone()])?
+    let _ = tool(h,"other",.Denied,probe)?
+    let initial = tool(h,agent,.Metadata,probe)?
+    let map = std.json.Cursor.new(initial)
+    expect(map.field("stage")?.as_str()? == "report" && !map.field("live_verified")?.as_bool()? &&
+           !map.field("visible")?.decode<Vec<str>>()?.is_empty(),"TCP probe must return metadata only")?
+    expect(map.field("agent")?.as_str()?==agent && !initial.contains(endpoint),"wrong profile or exposed local selector")?
+    status(initial,"brightness.read","available","ungranted")?
+    let _ = tool(h,agent,.Denied,Call {action:"invoke",target:id.clone(),capability:"brightness.read"})?
+    let note = r#"{"detail":"The manufacturer documents an optional sensor on a separate bridge operation.","source":"https://example.org/manual"}"#
+    let _ = tool(h,agent,.Denied,Call {action:"finding",target:id.clone(),capability:"extra.read",input:"verified",expected:note.clone()})?
+    let _ = tool(h,agent,.Metadata,Call {action:"finding",target:id.clone(),capability:"extra.read",input:"buildable",expected:note})?
+    let report = Call {action:"report",target:id.clone()}
+    status(tool(h,agent,.Metadata,report)?,"extra.read","buildable","unavailable")?
+    let _ = tool(h,agent,.Denied,Call {action:"request_access",target:id.clone(),input:"lamp-bridge",capability:"extra.read"})?
+    let _ = tool(h,"other",.Denied,access)?
+    if !agent.is_empty() {
+        let _ = tool(h,agent,.Denied,Call {action:"request_access",target:endpoint,input:"lamp-bridge",capability:"brightness.read"})?
+        let _ = tool(h,agent,.Denied,Call {action:"build_plan",target:id.clone(),capability:"extra.read"})?
+        let plan = owner(h,["build_plan",id.clone(),"extra.read"])?
+        let task = std.json.Cursor.new(plan)
+        expect(task.field("stage")?.as_str()? == "build" && !task.field("live_allowed")?.as_bool()? &&
+               task.field("investigation_id")?.as_str()? == id && task.field("capability")?.as_str()? == "extra.read" &&
+               task.field("source")?.as_str()? == "https://example.org/manual" &&
+               !task.field("task")?.as_str()?.is_empty(),"incorrect development handoff")?
+        let handoff = tool(h,agent,.Metadata,report)?
+        expect(std.json.Cursor.new(handoff).field("build_requested")?.as_str()? == "extra.read","owner task missing from report")?
+        status(handoff,"extra.read","buildable","unavailable")?
+    }
+    let request = tool(h,agent,.Metadata,access)?
+    let rid = std.json.Cursor.new(request).field("request_id")?.as_str()?
+    in_inbox(h,rid,"access",agent)?
+    let _ = tool(h,agent,.Denied,Call {action:"allow",target:rid.clone(),input:"panel"})?
+    expect(owner(h,["connections"])?=="[]","investigation must not create operational grants")?
+    let _ = owner(h,["allow",rid.clone(),"panel","--only","brightness.read"])?
+    let selected = tool(h,agent,.Metadata,report)?
+    let approved = std.json.Cursor.new(selected)
+    expect(approved.field("stage")?.as_str()?=="approved" && !approved.field("live_verified")?.as_bool()? &&
+           approved.field("authorized_targets")?.index(0)?.as_str()?=="@panel","approval must not imply verification")?
+    status(selected,"brightness.set","restricted","restricted")?
+    status(selected,"brightness.read","available","allowed")?
+    let _ = tool(h,session,.Denied,Call {action:"invoke",target:"@panel",capability:"brightness.set",input:"91"})?
+    let read = Call {action:"invoke",target:"@panel",capability:"brightness.read"}
+    let list = Call {action:"connections"}
+    expect(tool(h,session,.Metadata,list)?.contains("@panel"),"own connection missing")?
+    isolated(h,"other",id)?
+    if !agent.is_empty() {
+        isolated(h,"",id)?
+        isolated(h,"@other",id)?
+        let delegated = tool(h,"@panel",.Metadata,Call {action:"capabilities",target:"@panel"})?
+        expect(delegated.contains("brightness.read") && !delegated.contains("brightness.set"),
+               "explicit delegation lost the grant's capability limits")?
+    }
+    let result = tool(h,session,.AuthorizedRead,read)?
+    let reply = std.json.Cursor.new(result)
+    expect(reply.field("value")?.as_str()? == "37" && reply.field("evidence")?.as_str()? == "bridge_reply",
+           "expected a validated bridge reply")?
+    let verified = tool(h,agent,.Metadata,report)?
+    let connected = std.json.Cursor.new(verified)
+    expect(connected.field("stage")?.as_str()?=="connected" && connected.field("live_verified")?.as_bool()? &&
+           connected.field("observations")?.index(0)?.field("evidence")?.as_str()?=="bridge_reply","missing live evidence")?
+    status(verified,"brightness.read","verified","allowed")?
+    status(verified,"brightness.set","restricted","restricted")?
+    status(verified,"extra.read","buildable","unavailable")?
+    let _ = owner(h,["revoke","@panel"])?
+    let _ = tool(h,session,.Denied,read)?
+    expect(owner(h,["connections"])?=="[]","grant remains after revocation")?
+    let revoked = tool(h,agent,.Metadata,report)?
+    let closed = std.json.Cursor.new(revoked)
+    expect(closed.field("stage")?.as_str()?=="report" && closed.field("authorized_targets")?.decode<Vec<str>>()?.is_empty() &&
+           closed.field("observations")?.decode<Vec<std.json.Value>>()?.is_empty(),"revoked grant still present in report")?
+    status(revoked,"brightness.read","available","ungranted")?
+    let stale = tool(h,agent,.Metadata,access)?
+    in_inbox(h,std.json.Cursor.new(stale).field("request_id")?.as_str()?,"access",agent)?
+    let _ = owner(h,["end",id.clone()])?
+    let _ = tool(h,agent,.Denied,report)?
+    expect(owner(h,["inbox"])?=="[]","ending an investigation left a linked request")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("bloodlink-investigation")?
+        defer work.close_quiet()
+        let exe = std.sys.Fs.resolve("./bloodlink")?
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        let h = Harness {exe:move exe,dir:work.path(),listener:move socket}
+        defer std.sys.Net.close_quiet(move h.listener)
+        std.sys.Net.set_nonblocking(h.listener,true)?
+        try {
+            prepare(h)?
+            exercise(h,"")?
+            exercise(h,"assistant")?
+        } catch {
+            Failure {reason} => { std.sys.Stdio.eprintln("Investigation failed: $reason"); return 1 }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("Investigation, profile isolation, build handoff, scoped consent, evidence and revocation passed.\n")?
+        0
+    }
+}

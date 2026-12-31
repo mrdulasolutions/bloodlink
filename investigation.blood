@@ -1,0 +1,344 @@
+namespace bloodlink
+
+// An immutable subject determines the request ID. An investigation can never
+// be resolved as a Connection and has no dispatch path to ordinary operations.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Subject {
+    endpoint: str
+    adapter: str
+    model: str
+    transport: str
+    manifest: str
+    agent: str
+    created_ns: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Investigation {
+    subject: Subject
+    permitted: bool = false
+    permitted_at: i64 = 0
+    completed: bool = false
+    inspected: bool = false
+    observed_at: i64 = 0
+    visible: Vec<str> = []
+    findings: Vec<Finding> = []
+    declined: Vec<str> = []
+    build_requested: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EvidenceInput { detail: str, source: str = "" }
+
+@derive(std.Json)
+struct Observation { capability: str, evidence: str, observed_at: i64 }
+
+@derive(std.Json)
+struct CapabilityReport {
+    investigation_id: str
+    stage: str
+    agent: str
+    model: str
+    adapter: str
+    transport: str
+    observed_at: i64
+    visible: Vec<str>
+    capabilities: Vec<MapItem>
+    observations: Vec<Observation>
+    build_requested: str
+    summary: str
+    question: str
+    next: str
+    live_verified: bool
+    authorized_targets: Vec<str>
+}
+
+const STUDIES: str = ".local/investigations"
+
+fn study_expiry(s: Investigation) -> i64 {
+    if s.permitted { s.permitted_at + 3600 } else { s.subject.created_ns / 1000000000 + 900 }
+}
+
+fn read_study(id: str) -> Option<Investigation> needs { std.sys.Fs } {
+    if !usb_hex(id,64) || !sdk_dir(".local",false) || !sdk_dir(STUDIES,false) { return .None }
+    let .Ok(s) = try std.json.decode<Investigation>(sdk_read("$STUDIES/$id.json",262144)) else { return .None }
+    if registry_digest(std.json.encode(s.subject)) != id { return .None }
+    .Some(move s)
+}
+
+fn save_study(id: str, s: Investigation) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$STUDIES/$id.json",std.json.encode(s))?
+}
+
+fn study_adapter(s: Investigation) -> Option<Adapter> needs { std.sys.Fs } fails {std.sys.IoError,std.Malformed} {
+    let subject = s.subject
+    if subject.adapter.is_empty() {
+        return .Some(Adapter {schema:2,id:"",name:subject.model.clone(),transport:subject.transport.clone(),version:"",actions:[]})
+    }
+    let .Some(m) = access_material(subject.adapter)? else { return .None }
+    if registry_digest(m.raw) != subject.manifest { return .None }
+    parse_adapter(m.raw)
+}
+
+fn study_scope(subject: Subject) -> str {
+    if subject.adapter=="mentra-live" { return "Check Bluetooth service and characteristic identifiers only. No telemetry, media or settings." }
+    if subject.transport=="usb" { return "Read system USB model identifiers and interface classes only. No raw device commands." }
+    if subject.transport=="serial" { return "Review port metadata and adapter definitions only. Do not open the serial port." }
+    if subject.transport=="ble" { return "Review Bluetooth discovery metadata only. No peripheral connection or commands." }
+    "Review the selected TCP address format and adapter definition only. No socket or device commands."
+}
+
+priv fn endpoint_kind(target: str) -> str {
+    if tcp_address(target).is_some() { return "network" }
+    if target.starts_with("serial:") && serial_name(target[7..target.len()]) { return "serial" }
+    if target.starts_with("usb:") {
+        let parts = target.split(":")
+        if parts.len()==4 && usb_hex(parts[1],4) && usb_hex(parts[2],4) && usb_port(parts[3]) { return "usb" }
+    }
+    if (std.os.target() is .MacOs && mac_selector(target)) || (std.os.target() is .Linux && ble_valid(target)) { return "ble" }
+    ""
+}
+
+fn start_study(req: Request, agent: str) -> str needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed } {
+    if req.target.len()>256 || !req.capability.is_empty() || !req.expected.is_empty() {
+        return "Error: investigate SELECTOR [ADAPTER]. Use a public adapter ID only."
+    }
+    let transport = endpoint_kind(req.target)
+    if transport.is_empty() { return "Error: select a local endpoint with add_offline or discover" }
+    let model = "Unidentified $transport device"
+    let digest = ""
+    if !req.input.is_empty() {
+        let .Some(m) = access_material(req.input)? else { return "Error: unknown or unready adapter. Omit the ID for metadata only." }
+        let .Some(a) = parse_adapter(m.raw) else { return "Error: invalid adapter" }
+        if a.id!=req.input || a.transport!=transport { return "Error: adapter and endpoint do not match" }
+        if canonical_usb_id(a.id) && transport=="usb" {
+            let fields = req.target.split(":")
+            if a.id!=std.text.ascii_lower_str("usb-${fields[1]}-${fields[2]}") { return "Error: USB model mismatch" }
+        }
+        model = a.name.clone()
+        digest = registry_digest(m.raw)
+    }
+    if !sdk_dir(".local",true) || !sdk_dir(STUDIES,true) || !sdk_dir(ACCESS_ROOT,true) { return "Error: investigation workspace unavailable" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: queue busy" }
+    defer lock.release()
+    let count = 0u64
+    for file in std.sys.Fs.list(STUDIES)? {
+        if file.name.len()!=69 || !file.name.ends_with(".json") { continue }
+        let key = file.name[0..64]
+        if read_study(key) is .Some(old) {
+            if study_expiry(old)<=epoch() { std.sys.Fs.remove("$STUDIES/${file.name}")?; continue }
+        }
+        count+=1
+    }
+    if count>=64 { return "Error: close earlier investigations before starting another" }
+    let subject = Subject {endpoint:req.target.clone(),adapter:req.input.clone(),model:move model,
+        transport:move transport,manifest:move digest,agent:if agent==OWNER { "" } else { agent.clone() },created_ns:std.sys.Clock.wall().ns}
+    let id = registry_digest(std.json.encode(subject))
+    if std.sys.Fs.exists("$STUDIES/$id.json")? { return "Error: duplicate investigation" }
+    let s = Investigation {subject:move subject}
+    save_study(id,s)?
+    "{\"stage\":\"pending\",\"question\":\"Allow this agent to investigate the selected device?\",\"investigation_id\":\"$id\",\"model\":${std.json.encode(s.subject.model)},\"scope\":${std.json.encode(study_scope(s.subject))},\"live_verified\":false,\"next\":\"Ask the owner to allow investigation in Requests or run ./bloodlink permit $id. Stop until permitted. Then use probe with this ID. No operational access is granted.\"}"
+}
+
+// Persist evidence only for successful operations on the exact live grant.
+// Never save raw readings here or use an alias as an evidence key.
+fn note_success(key: str, capability: str, evidence: str) needs {std.sys.Fs,std.sys.Clock} {
+    if !usb_hex(key,64) || !sdk_dir(".local",false) || !sdk_dir(".local/observations",true) { return }
+    let file = ".local/observations/$key.json"
+    let .Some(lock) = std.sys.Fs.try_lock_path(file) ?? .None else { return }
+    defer lock.release()
+    let prior = std.json.decode<Vec<Observation>>(sdk_read(file,32768)) ?? []
+    let rows: Vec<Observation> = [Observation {capability:capability.clone(),evidence:evidence.clone(),observed_at:epoch()}]
+    for row in move prior {
+        if rows.len()>=64 { break }
+        if row.capability!=capability { rows.push(move row) }
+    }
+    // Telemetry history is best effort. A failed save must never replay a call.
+    if (try std.sys.Fs.write_atomic(file,std.json.encode(rows))).is_err() { return }
+}
+
+priv fn report_summary(s: Investigation, allowed: Vec<str>, verified: Vec<str>) -> str {
+    if !s.permitted { return "Waiting for permission to investigate. No device commands have been sent." }
+    if !s.completed { return "The owner allowed a limited inspection. Device actions still require a separate grant." }
+    if !verified.is_empty() {
+        return "Successful responses for ${std.text.join(verified,", ")}. Currently allowed actions are ${std.text.join(allowed,", ")}."
+    }
+    if !allowed.is_empty() { return "Access approved for ${std.text.join(allowed,", ")}. These actions have not returned a result yet." }
+    if s.inspected { return "The device responded to inspection. No ongoing access has been granted." }
+    "Metadata review complete. A live connection has not been verified."
+}
+
+priv fn owner_question(s: Investigation, rows: Vec<MapItem>) -> str {
+    if !s.permitted { return "Allow this agent to investigate this device?" }
+    if !s.completed || !s.build_requested.is_empty() { return "" }
+    let ask = Vec.new<str>()
+    let build = Vec.new<str>()
+    for row in rows {
+        if row.permission=="ungranted" || row.permission=="investigation_only" { ask.push(row.id.clone()) }
+        if row.status=="buildable" || row.status=="investigating" { build.push(row.id.clone()) }
+    }
+    let questions = Vec.new<str>()
+    if !ask.is_empty() { questions.push("Which actions, if any, should this agent be able to use (${std.text.join(ask,", ")})?") }
+    if !build.is_empty() { questions.push("Would you like a development plan for any of these ideas (${std.text.join(build,", ")})?") }
+    if rows.is_empty() { questions.push("Which model or protocol should the agent research, and what would you like it to do?") }
+    std.text.join(questions," ")
+}
+
+fn make_report(id: str, s: Investigation, a: Adapter) -> CapabilityReport needs { std.sys.Fs,std.sys.Clock }
+    fails { std.sys.IoError,std.Malformed } {
+    let grants = Vec.new<str>()
+    let verified = Vec.new<str>()
+    let observations = Vec.new<Observation>()
+    let aliases = Vec.new<str>()
+    if s.completed {
+        for target in connection_targets()? {
+            let .Some(r) = resolve_connection(target)? else { continue }
+            if r.investigation!=id || r.agent!=s.subject.agent || r.endpoint!=s.subject.endpoint || r.adapter.id!=s.subject.adapter { continue }
+            aliases.push(target.clone())
+            for op in r.adapter.actions { if !grants.contains(op.id) { grants.push(op.id.clone()) } }
+            let seen = std.json.decode<Vec<Observation>>(sdk_read(".local/observations/${r.profile_key}.json",32768)) ?? []
+            for row in move seen {
+                if sdk_find(r.adapter,row.capability) == r.adapter.actions.len() || verified.contains(row.capability) { continue }
+                verified.push(row.capability.clone())
+                observations.push(move row)
+            }
+        }
+    }
+    let stage = if !s.permitted { "pending" } else if !s.completed { "permitted" }
+        else if aliases.is_empty() { "report" } else if verified.is_empty() { "approved" } else { "connected" }
+    let rows = if s.completed { capability_rows(a,s.findings,grants,verified,s.declined,s.inspected) } else { Vec.new<MapItem>() }
+    let next = if !s.permitted { "Wait for the owner's investigation decision. No access granted." }
+        else if !s.completed { "Run probe with this investigation ID. Never invoke operational capabilities during inspection." }
+        else if !s.build_requested.is_empty() { development_task(s.build_requested,rows,a.transport) }
+        else if !aliases.is_empty() { "Check capabilities on each authorized target. Run only the requested and granted actions. Report evidence, then stop. Do not retry writes." }
+        else if a.id.is_empty() { "Research public model and protocol sources. Record candidate actions with finding. A compatible adapter must pass offline checks and a new investigation before requesting access." }
+        else { "Explain visible facts, available actions and development ideas separately. Ask which actions the owner wants. Use request_access with this investigation ID and only selected IDs. Wait for local approval. Only a successful reply verifies an operation." }
+    let question = owner_question(s,rows)
+    CapabilityReport {investigation_id:id.clone(),stage,agent:s.subject.agent.clone(),model:s.subject.model.clone(),
+        adapter:a.id.clone(),transport:s.subject.transport.clone(),observed_at:s.observed_at,visible:s.visible.clone(),
+        summary:report_summary(s,grants,verified),question:move question,capabilities:move rows,observations:move observations,build_requested:s.build_requested.clone(),next,
+        live_verified:s.inspected || !verified.is_empty(),authorized_targets:move aliases}
+}
+
+fn active_study(id: str, agent: str) -> Option<Investigation> needs {std.sys.Fs,std.sys.Clock} {
+    let .Some(s) = read_study(id) else { return .None }
+    if (agent!=OWNER && agent!=s.subject.agent) || study_expiry(s)<=epoch() ||
+        s.permitted_at>epoch() || s.subject.created_ns>std.sys.Clock.wall().ns { return .None }
+    .Some(move s)
+}
+
+fn linked_request_active(p: AccessRequest) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    if p.investigation.is_empty() { return p.agent.is_empty() }
+    let .Some(s) = active_study(p.investigation,p.agent) else { return false }
+    s.permitted && s.completed && s.subject.agent==p.agent && s.subject.manifest==p.manifest_sha256 &&
+        s.subject.adapter==p.adapter && s.subject.endpoint==p.endpoint
+}
+
+// A denial is a report annotation, never a replacement for the grant check.
+// A later approval removes the earlier annotation for those actions only.
+fn record_decision(p: AccessRequest, approved: str) needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    if p.investigation.is_empty() { return }
+    let .Some(s) = active_study(p.investigation,p.agent) else { return }
+    let kept = Vec.new<str>()
+    let yes = approved.split(",")
+    let asked = p.only.split(",")
+    for key in s.declined { if !asked.contains(key) { kept.push(key.clone()) } }
+    for key in asked { if !yes.contains(key) { kept.push(key.clone()) } }
+    s.declined=move kept
+    save_study(p.investigation,s)?
+}
+
+priv fn inspect_subject(mut s: Investigation) -> str needs {std.sys.Fs,std.sys.Clock,BlueBus,MacBle}
+    fails {std.sys.IoError} {
+    let sub = s.subject
+    if sub.adapter=="mentra-live" {
+        let result = ble_operation(sub.endpoint,"ble.inspect")
+        if result.starts_with("Error:") { return move result }
+        s.visible.push("The glasses responded to Bluetooth discovery. Found service 4860, notification characteristic 70ff and write characteristic 71ff.")
+        s.visible.push("The inspection did not request battery, status, camera or microphone data. Its connection was temporary.")
+        s.inspected=true
+    } else if sub.transport=="usb" {
+        let raw = usb_lookup(sub.endpoint)?
+        let .Ok(d) = try std.json.decode<UsbInfo>(raw) else { return "Error: USB device unavailable" }
+        s.visible.push("Linux reports USB vendor ${d.vendor_id}, product ${d.product_id}. No device commands were sent.")
+        if !d.interfaces.is_empty() { s.visible.push("USB interface classes include ${std.text.join(d.interfaces,", ")}.") }
+        s.inspected=true
+    } else if sub.transport=="serial" {
+        if serial_list().contains(sub.endpoint) { s.visible.push("The operating system lists the selected serial port.") }
+        else { s.visible.push("The selected serial port is currently absent.") }
+        s.visible.push("The port has not been opened. Confirm the device model, baud rate and command format.")
+    } else if sub.transport=="ble" {
+        s.visible.push("A Bluetooth selector was provided. No service probe is selected for this model. No connection was attempted.")
+    } else {
+        s.visible.push("The selected TCP address is valid. No socket was opened during inspection. Confirm the device model and protocol separately.")
+    }
+    if sub.adapter.is_empty() { s.visible.push("No adapter selected. Check a public model or protocol manual and record findings before proposing an adapter.") }
+    s.completed=true
+    s.observed_at=epoch()
+    ""
+}
+
+// Do not hold the owner queue lock while a device is responding. Recheck the
+// subject after I/O so an in-flight probe cannot resurrect a closed request.
+priv fn probe_study(id: str, agent: str) -> str needs {std.sys.Fs,std.sys.Clock,BlueBus,MacBle}
+    fails {std.sys.IoError,std.Malformed} {
+    if !usb_hex(id,64) || !sdk_dir(STUDIES,false) { return "Error: unknown investigation" }
+    let .Some(probe) = std.sys.Fs.try_lock_path("$STUDIES/probe")? else { return "Error: another probe is in progress" }
+    defer probe.release()
+    let .Some(s) = active_study(id,agent) else { return "Error: unknown or expired investigation" }
+    if !s.permitted { return "Error: pending local permission to investigate" }
+    let .Some(a) = study_adapter(s)? else { return "Error: adapter changed. Start a fresh investigation." }
+    if s.completed { return std.json.encode(make_report(id,s,a)?) }
+    let error = inspect_subject(mut s)?
+    if !error.is_empty() { return move error }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    let .Some(current) = active_study(id,agent) else { return "Error: investigation ended during inspection" }
+    if !current.permitted || current.completed || study_adapter(current)?.is_none() { return "Error: investigation changed" }
+    save_study(id,s)?
+    std.json.encode(make_report(id,s,a)?)
+}
+
+fn investigation_call(req: Request, agent: str) -> str needs {std.sys.Fs,std.sys.Clock,BlueBus,MacBle}
+    fails {std.sys.IoError,std.Malformed} {
+    if req.action=="investigate" { return start_study(req,agent)? }
+    if req.action!="finding" && (!req.capability.is_empty() || !req.input.is_empty() || !req.expected.is_empty()) {
+        return "Error: supply only the investigation ID"
+    }
+    let id = req.target
+    if req.action=="probe" { return probe_study(id,agent)? }
+    if !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: unknown investigation" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    let .Some(s) = active_study(id,agent) else { return "Error: unknown or expired investigation" }
+    let .Some(a) = study_adapter(s)? else { return "Error: adapter changed. Start a fresh investigation." }
+    if req.action=="finding" {
+        if !s.permitted || !s.completed || req.expected.len()>4096 { return "Error: complete inspection before submitting a bounded finding" }
+        let .Ok(note) = try std.json.decode<EvidenceInput>(req.expected) else { return "Error: expected JSON with detail and source" }
+        let f = Finding {id:req.capability.clone(),status:req.input.clone(),detail:move note.detail,source:move note.source}
+        if !valid_finding(f) || reserved_finding(a,f.id) {
+            return "Error: use a new capability ID and a supported research status. Buildable or unsupported claims require a public HTTPS source."
+        }
+        let slot = s.findings.len()
+        for i in 0..s.findings.len() {
+            if s.findings[i].id!=f.id { continue }
+            if s.findings[i].status!="investigating" || f.status=="investigating" {
+                return "Error: only an unresolved finding can be resolved with a source"
+            }
+            slot=i
+            break
+        }
+        if slot==s.findings.len() {
+            if slot>=16 { return "Error: finding limit reached" }
+            s.findings.push(move f)
+        } else {
+            if s.build_requested==f.id { s.build_requested="" }
+            s.findings[slot]=move f
+        }
+        save_study(id,s)?
+    }
+    std.json.encode(make_report(id,s,a)?)
+}
