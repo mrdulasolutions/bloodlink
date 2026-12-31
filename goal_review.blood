@@ -1,0 +1,102 @@
+namespace bloodlink
+
+@derive(std.Json)
+struct PackagePreview {
+    submitted: bool = false
+    sha256: str
+    files: Vec<PackageFile>
+    destination: str = "mrdulasolutions/bloodlink-registry"
+    next: str = "Review the exact files for identifying information, secrets and command effects. Submission creates a public GitHub branch and pull request with these files and the updated catalog index. Nothing has been sent."
+}
+
+// Only local owner commands reach this function. A token identifies the goal
+// and its evidence. It does not convey authority to an MCP client.
+fn decide_goal(args: Vec<str>, mut outgoing: Vec<PackageFile>) -> str
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let cmd=args[0]
+    let result=cmd=="goal_result"
+    let send=cmd=="package_submit"
+    if (result && (args.len()!=4 || (args[3]!="works" && args[3]!="retry"))) ||
+        (send && (args.len()!=4 || args[3]!="--submit")) ||
+        (!send && !result && (args.len()!=3 || (cmd!="package_preview" && cmd!="package_decline"))) {
+        return "Error: goal_result ID TOKEN works|retry, package_preview ID TOKEN, package_decline ID TOKEN or package_submit ID SHA256 --submit"
+    }
+    let id=args[1]
+    let check=args[2]
+    if !usb_hex(check,64) || !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: invalid review or investigation" }
+    let .Some(lock)=std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
+    defer lock.release()
+    let .Some(s)=active_study(id,OWNER) else { return "Error: investigation ended or expired" }
+    let .Some(a)=study_adapter(s)? else { return "Error: adapter changed" }
+    let report=make_report(id,s,a)?
+    let .Some(plan)=report.goal else { return "Error: no goal to review" }
+    if !send && plan.token!=check { return "Error: goal or evidence changed. Review the current report." }
+    if result {
+        if plan.stage!="confirm" || s.goal_data.decision=="submitting" {
+            return "Error: every required action needs a fresh, authorized response before confirmation"
+        }
+        if args[3]=="works" {
+            s.goal_data.confirmed=plan.token.clone()
+        } else {
+            s.goal_data.started_ns=std.sys.Clock.wall().ns
+            s.goal_data.confirmed=""
+        }
+        s.goal_data.preview=""
+    } else {
+        if plan.stage!="complete" || !plan.offer_package { return "Error: no eligible contribution for this goal" }
+        if cmd=="package_decline" {
+            s.goal_data.decision="declined"
+            s.goal_data.preview=""
+        } else {
+            let files=contribution_files(a,s.subject.manifest)
+            if files.len()!=4 { return "Error: package source or offline proof changed" }
+            let digest=registry_digest(std.json.encode(files))
+            if !send {
+                s.goal_data.preview=digest.clone()
+                save_study(id,s)?
+                let raw=std.json.encode(PackagePreview {sha256:move digest,files:move files})
+                return std.json.format_pretty(raw) ?? raw.clone()
+            }
+            if s.goal_data.preview!=digest || digest!=check {
+                return "Error: review this exact package locally with package_preview before submitting"
+            }
+            // Claim this approval once. Never hold the owner queue during HTTP.
+            s.goal_data.decision="submitting"
+            s.goal_data.preview=""
+            save_study(id,s)?
+            outgoing=move files
+            return a.id.clone()
+        }
+    }
+    save_study(id,s)?
+    std.json.encode(make_report(id,s,a)?)
+}
+
+priv fn finish_submission(id: str, success: bool) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let .Some(lock)=std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return }
+    defer lock.release()
+    let .Some(s)=read_study(id) else { return }
+    if s.goal_data.decision!="submitting" { return }
+    // A network failure can happen after a public branch was created. Require
+    // a fresh review before a deliberate retry and never retry automatically.
+    s.goal_data.decision=if success { "submitted" } else { "" }
+    save_study(id,s)?
+}
+
+fn owner_goal(args: Vec<str>) -> str needs {std.sys.Fs,std.sys.Clock,std.sys.Env,http.Client}
+    fails {std.sys.IoError,std.Malformed} {
+    let files=Vec.new<PackageFile>()
+    let reply=decide_goal(args,mut files)?
+    if files.is_empty() { return move reply }
+    let token=std.sys.Env.var("GH_TOKEN") ?? (std.sys.Env.var("GITHUB_TOKEN") ?? "")
+    let work=".local/package-${std.sys.Clock.now()}"
+    let outcome="Error: unable to prepare submission"
+    if (try std.sys.Fs.create_dir_mode(work,448)).is_ok() {
+        outcome=submit_files(work,reply,files,token) ?? "Error: submission interrupted. Check GitHub before trying again."
+        if (try std.sys.Fs.remove_tree(work)).is_err() {
+            outcome.push(" Could not remove local staging directory $work.")
+        }
+    }
+    finish_submission(args[1],!outcome.starts_with("Error:"))?
+    move outcome
+}

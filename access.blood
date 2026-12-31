@@ -15,6 +15,7 @@ struct AccessRequest {
     created_ns: i64
     agent: str = ""
     investigation: str = ""
+    goal: str = ""
 }
 
 struct AccessMaterial {
@@ -140,6 +141,12 @@ fn request_access_as(req: Request, agent: str) -> str needs { std.sys.Fs, std.sy
         if !s.permitted || !s.completed || s.subject.adapter!=p.adapter || s.subject.manifest!=p.manifest_sha256 {
             return "Error: complete the investigation for this exact adapter first"
         }
+        p.goal=goal_binding(s)
+        if !p.goal.is_empty() {
+            for key in req.capability.split(",") {
+                if !s.goal_data.required.contains(key) { return "Error: requested action is outside the current goal" }
+            }
+        }
         p.endpoint=s.subject.endpoint.clone()
         p.investigation=req.target.clone()
         p.agent=s.subject.agent.clone()
@@ -198,8 +205,13 @@ fn owner_request(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fail
     }
     let .Some(selected) = requested_actions(p,m.raw) else { return "Error: invalid request" }
     if cmd=="review" {
+        let intent=""
+        if !p.goal.is_empty() {
+            let .Some(s)=active_study(p.investigation,p.agent) else { return "Error: missing investigation" }
+            intent=s.goal_data.intent.clone()
+        }
         let effects = implemented_rows(selected,[],[],[],false)
-        let details = "{\"request_id\":\"$id\",\"request\":${std.json.encode(p)},\"grant_seconds\":3600,\"action_details\":${std.json.encode(effects)},\"requested_actions\":${std.json.encode(selected.actions)},\"stream_requests\":${std.json.encode(wire_previews(selected))},\"full_manifest\":${m.raw},\"offline_evidence\":${m.evidence},\"live_verified\":false,\"decision\":\"Check the physical endpoint, effects and source claims independently. Only the selected actions will be granted. Use allow $id NAME [--only IDS] or deny $id.\"}"
+        let details = "{\"request_id\":\"$id\",\"intent\":${std.json.encode(intent)},\"request\":${std.json.encode(p)},\"grant_seconds\":3600,\"action_details\":${std.json.encode(effects)},\"requested_actions\":${std.json.encode(selected.actions)},\"stream_requests\":${std.json.encode(wire_previews(selected))},\"full_manifest\":${m.raw},\"offline_evidence\":${m.evidence},\"live_verified\":false,\"decision\":\"Check the physical endpoint, effects and source claims independently. Only the selected actions will be granted. Use allow $id NAME [--only IDS] or deny $id.\"}"
         return std.json.format_pretty(details) ?? details.clone()
     }
     if cmd!="allow" { return "Error: unsupported owner action" }

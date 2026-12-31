@@ -78,10 +78,31 @@ fn api_nested(raw: str, key: str, field: str) -> str {
     inner.as_str() ?? ""
 }
 
-// Only the two validated files enter the commit. Using the Git data API
-// avoids a local checkout, user Git hooks and accidental staging of profiles.
+// Both flows use explicit file lists. No staging of workspaces or device data.
 fn submit_manifest(work: str, raw: str, id: str, token: str) -> str
     needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    submit_files(work,id,[PackageFile {path:"catalog/$id.json",content:raw.clone()}],token)?
+}
+
+fn contribution_tree(parent: str, files: Vec<PackageFile>,index: str) -> str {
+    let entries=Vec.new<str>()
+    for file in files {
+        entries.push("{\"path\":${std.json.encode(file.path)},\"mode\":\"100644\",\"type\":\"blob\",\"content\":${std.json.encode(file.content)}}")
+    }
+    entries.push("{\"path\":\"catalog/index.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":${std.json.encode(index)}}")
+    "{\"base_tree\":\"$parent\",\"tree\":[${std.text.join(entries,",")}]}"
+}
+
+fn submit_files(work: str, id: str, files: Vec<PackageFile>, token: str) -> str
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    if !valid_adapter_id(id) || (files.len()!=1 && files.len()!=4) || files[0].path!="catalog/$id.json" {
+        return "Error: invalid contribution file list"
+    }
+    if files.len()==4 && (files[1].path!="packages/$id/README.md" || files[2].path!="packages/$id/permissions.json" ||
+        files[3].path!="packages/$id/fixtures.json") { return "Error: invalid package paths" }
+    let raw=files[0].content
+    let .Some(a)=parse_adapter(raw) else { return "Error: invalid public definition" }
+    if a.id!=id || bundled_adapter(id) { return "Error: invalid package ID" }
     if token.is_empty() { return "Error: set GH_TOKEN or GITHUB_TOKEN to submit" }
     let upstream = "mrdulasolutions/bloodlink-registry"
     let repo = "repos/$upstream"
@@ -114,11 +135,7 @@ fn submit_manifest(work: str, raw: str, id: str, token: str) -> str
         }
     }
 
-    let manifest = std.json.encode(raw)
-    let index = std.json.encode(std.sys.Fs.read_text("$dir/index.json")?)
-    let file = "{\"path\":\"catalog/$id.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":$manifest}"
-    let listing = "{\"path\":\"catalog/index.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":$index}"
-    let tree_body = "{\"base_tree\":\"$parent\",\"tree\":[$file,$listing]}"
+    let tree_body=contribution_tree(parent,files,std.sys.Fs.read_text("$dir/index.json")?)
     let tree = api_field(github("$dest/git/trees",token,tree_body),"sha")
     if !usb_hex(tree,40) { return "Error: cannot stage files. Check token permissions or retry once fork is ready." }
     let commit_body = "{\"message\":\"Register $id\",\"tree\":\"$tree\",\"parents\":[\"$revision\"]}"

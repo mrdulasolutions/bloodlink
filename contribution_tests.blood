@@ -1,0 +1,126 @@
+namespace bloodlink
+
+// Exercise the same offline draft and installation path as a real contribution,
+// but keep all draft records and generated files in memory.
+priv fn prepare_contribution(raw: str, cases: str) -> Adapter needs {std.sys.Fs}
+    fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let a = std.json.decode<Adapter>(raw)?
+    let id = a.id
+    assert !propose_draft(id,raw,cases).starts_with("Error:")
+    for op in a.actions {
+        let note = Request {action:"draft_record",target:id.clone(),capability:op.id.clone(),
+            input:"https://example.org/private-document",expected:"Private evidence at serial:ttyACM0"}
+        let proof = Request {action:"draft_attest",target:id.clone(),capability:op.id.clone(),
+            input:"Private review for agent Alice using tcp:127.0.0.1:1234"}
+        assert !agent_draft(note).starts_with("Error:")
+        assert !agent_draft(proof).starts_with("Error:")
+    }
+    let digest = registry_digest(raw)
+    assert contribution_files(a,digest).is_empty()
+    assert !install_definition(raw,digest)?.starts_with("Error:")
+    a
+}
+
+test "contribution packages Rigol and hardware examples with synthetic fixtures and no evidence data" {
+    for name in ["rigol-ds1054z","usb","serial","protocol","instrument","bridge"] {
+        let raw = ""
+        let cases = ""
+        provide {std.sys.Host} {
+            raw = std.sys.Fs.read_text("examples/$name/manifest.json")?
+            cases = std.sys.Fs.read_text("examples/$name/fixtures.json")?
+        }
+        provide {std.sys.MemFs} {
+            let a = prepare_contribution(raw,cases)?
+            let digest = registry_digest(raw)
+            let files = contribution_files(a,digest)
+            assert files.len()==4
+            let json = std.json.encode(files)
+            assert json == std.json.encode(contribution_files(a,digest))
+            for private_text in ["https://","example.org","Private","ttyACM0","127.0.0.1","Alice",".local","1.000000e+00","2.000000e-01"] {
+                assert !json.contains(private_text)
+            }
+            assert files[0].path=="catalog/${a.id}.json" && files[0].content==raw
+            let dir="packages/${a.id}"
+            assert files[1].path=="$dir/README.md" && files[1].content.contains("Limitations")
+            assert files[2].path=="$dir/permissions.json"
+            let permissions = std.json.Cursor.new(files[2].content)
+            assert permissions.field("adapter")?.as_str()?==a.id && permissions.field("transport")?.as_str()?==a.transport
+            let actions = permissions.field("actions")?.decode<Vec<Operation>>()?
+            assert std.json.encode(actions)==std.json.encode(a.actions)
+            assert files[3].path=="$dir/fixtures.json" && files[3].content!=cases
+            assert !sdk_conform(a,files[3].content).starts_with("Error:")
+            let examples=std.json.decode<Vec<SdkFixture>>(files[3].content)?
+            assert examples.len()==a.actions.len()
+            for op in a.actions {
+                assert files[1].content.contains(op.id) && files[1].content.contains(op.op)
+                if op.op=="line.request" || op.op=="binary.request" || op.op=="bridge.call" {
+                    assert files[1].content.contains("may change")
+                }
+            }
+        }
+    }
+}
+
+priv fn package_probe(value: str) -> str {
+    std.json.encode(Adapter {schema:2,id:"probe",name:"Probe",version:"1.0.0",transport:"network",
+        actions:[Operation {id:"sample.read",op:"line.request",value:value.clone()}]})
+}
+
+test "contribution checks both pins, exact manifest and every private proof before generating anything" {
+    provide {std.sys.MemFs} {
+        let raw = package_probe("READ?")
+        let digest = registry_digest(raw)
+        let cases = r#"[{"action":"sample.read","input":"sensitive\r\n","expected":"sensitive"}]"#
+        let a = prepare_contribution(raw,cases)?
+        let expected = contribution_files(a,digest)
+        assert expected.len()==4 && !std.json.encode(expected).contains("sensitive")
+        assert contribution_files(a,registry_digest("$raw ")).is_empty()
+        let other = std.json.decode<Adapter>(package_probe("RESET"))?
+        assert contribution_files(other,digest).is_empty()
+        let root=".local/sdk/probe"
+        for path in ["$root/manifest.json","$root/agent.pin","$root/fixtures.json","$root/sample.read.source.json",
+                     "$root/sample.read.proof.json",".local/registry/probe.json",".local/registry/probe.sha256"] {
+            let old = std.sys.Fs.read_text(path)?
+            std.sys.write_text(path,"")?
+            assert contribution_files(a,digest).is_empty()
+            std.sys.write_text(path,old)?
+        }
+        let path="$root/sample.read.proof.json"
+        let proof=std.json.decode<SdkProof>(std.sys.Fs.read_text(path)?)?
+        proof.note="{}"
+        std.sys.write_text(path,std.json.encode(proof))?
+        assert contribution_files(a,digest).is_empty()
+        // Even a re-pinned fixture and matching proof cannot bypass a failing offline test.
+        let bad=cases.replace("\"expected\":\"sensitive\"","\"expected\":\"wrong\"")
+        proof.note=std.sys.Fs.read_text("$root/sample.read.source.json")?
+        proof.fixtures=bad.clone()
+        std.sys.write_text(path,std.json.encode(proof))?
+        std.sys.write_text("$root/fixtures.json",bad)?
+        std.sys.write_text("$root/agent.pin",agent_draft_pin(raw,bad))?
+        assert contribution_files(a,digest).is_empty()
+    }
+}
+
+test "contribution blocks machine details, credential markers and opaque command payloads" {
+    let base = package_probe("READ?")
+    let cases = r#"[{"action":"sample.read","input":"ok\n","expected":"ok"}]"#
+    for raw in [package_probe("AUTH:KEY"),package_probe("SET PASSWORD value"),package_probe("GET /Users/example"),
+                package_probe("tcp:10.0.0.1:8080"),package_probe("BLE:ABCD"),package_probe("AA:BB:CC:DD:EE:FF"),
+                base.replace("Probe","My MacBook"),base.replace("Probe","user@example.org"),
+                base.replace("Probe","Serial Number 4005"),base.replace("Probe","ttyUSB0"),
+                base.replace("probe","my-api-key"),base.replace("sample.read","token.read")] {
+        provide {std.sys.MemFs} {
+            let candidate=std.json.decode<Adapter>(raw)?
+            let fixture=cases.replace("sample.read",candidate.actions[0].id)
+            let a=prepare_contribution(raw,fixture)?
+            assert contribution_files(a,registry_digest(raw)).is_empty()
+        }
+    }
+    for payload in ["70617373776f7264:1","41424344:1","1234567890ab:1"] {
+        provide {std.sys.MemFs} {
+            let raw = base.replace("line.request","binary.request").replace("READ?",payload)
+            let a=prepare_contribution(raw,r#"[{"action":"sample.read","input":"FF","expected":"ff"}]"#)?
+            assert contribution_files(a,registry_digest(raw)).is_empty()
+        }
+    }
+}

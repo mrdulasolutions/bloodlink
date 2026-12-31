@@ -88,7 +88,7 @@ fn adapter_spec() -> str {
     "draft_test: target=ID. For streams use draft_encode with target=ID and capability=action ID. Compare request_hex against the specification.",
     "draft_record: target=ID, capability=action ID, input=HTTPS source, expected=finding with section and limitations.",
     "draft_attest: target=ID, capability=action ID, input=offline test summary. Repeat for each action until stage review.",
-    "For a completed draft, call investigate with the selector in target and draft ID in input. Wait for local permit, then probe with the investigation ID. For request_access use target=completed investigation ID, input=adapter ID, capability=comma-separated requested IDs. Serial baud is optional in expected. Wait for owner approval, then check connections and capabilities on the approved name. Only invoke authorized actions."
+    "For a completed draft call use_adapter with the goal investigation ID in target and draft ID in input. For a separate bridge use use_bridge with a new owner-selected endpoint in expected. Without a goal use investigate with the selector in target. Wait for local permit, then probe with the investigation ID. For request_access use target=completed investigation ID, input=adapter ID, capability=comma-separated requested IDs. Serial baud is optional in expected. Wait for owner approval, then check connections and capabilities on the approved name. Only invoke authorized actions."
   ],
   "live_verified": false
 }"#

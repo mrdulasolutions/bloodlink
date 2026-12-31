@@ -10,6 +10,14 @@ struct Harness {
 
 struct Mismatch { check: str }
 
+const INTENT: str = "Tell me the channel one scale for my private lab notebook."
+const REQUIRED: str = "ch1.scale.read"
+
+struct Proposal {
+    initial: str
+    request: str
+}
+
 fn expect(ok: bool, check: str) fails { Mismatch } {
     if !ok { fail Mismatch { check: check.clone() } }
 }
@@ -27,6 +35,13 @@ fn cli(h: Harness, args: Vec<str>) -> str needs { std.sys.Process } fails { std.
     let out = std.sys.Process.run_status(command(h,args))?
     expect(out.status == .Code { code: 0 },"CLI ${args[0]} failed: ${out.stderr}")?
     out.stdout.trim()
+}
+
+fn blocked(h: Harness, args: Vec<str>) needs { std.sys.Process, std.sys.Net } fails { std.sys.IoError, Mismatch } {
+    let out = std.sys.Process.run_status(command(h,args))?
+    expect(out.status == .Code { code:1 } && out.stdout.is_empty() && out.stderr.starts_with("Error:"),
+           "unexpected approval or output for ${args[0]}")?
+    expect_idle(h)?
 }
 
 // No adapter code, manifest or fixture is used by the simulated instrument.
@@ -68,12 +83,14 @@ struct Call {
 }
 
 @derive(Copy)
-enum Server { Developer, Scoped }
+enum Server { Developer, Scoped, Other }
 
 // Start a new MCP process for each round trip to exercise persisted state.
 fn mcp(h: Harness, server: Server, call: Call, denied: bool) -> str
     needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Mismatch } {
-    let args: Vec<str> = if server is .Scoped { ["mcp","@scope"] } else { ["mcp","--agent","bench-agent"] }
+    let args: Vec<str> = if server is .Scoped { ["mcp","@scope"] }
+        else if server is .Other { ["mcp","--agent","another-agent"] }
+        else { ["mcp","--agent","bench-agent"] }
     let messages = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"onboarding","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodlink","arguments":CALL}}
@@ -108,7 +125,21 @@ fn no_access(h: Harness) needs { std.sys.Process, std.sys.Net } fails { std.sys.
     expect_idle(h)?
 }
 
-fn develop(h: Harness, endpoint: str) -> str
+fn goal_state(report: str, stage: str, offer: bool) -> str fails { std.json.Bad, Mismatch } {
+    let goal = std.json.Cursor.new(report).field("goal")?
+    let required = goal.field("required")?.decode<Vec<str>>()?
+    let first = goal.field("steps")?.index(0)?
+    expect(goal.field("intent")?.as_str()? == INTENT && required.len()==1 && required[0]==REQUIRED &&
+           first.field("id")?.as_str()?==REQUIRED && !first.field("state")?.as_str()?.is_empty(),
+           "goal lost its original request or required capability")?
+    let actual = goal.field("stage")?.as_str()?
+    expect(actual==stage && goal.field("offer_package")?.as_bool()?==offer,"expected goal $stage, got $actual")?
+    let token = goal.field("token")?.as_str()?
+    expect(token.len()==64,"expected a goal token")?
+    token.clone()
+}
+
+fn develop(h: Harness, endpoint: str) -> Proposal
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Mismatch } {
     let report = mcp(h,.Developer,Call { action:"add_offline",target:"Rigol DS1054Z",input:endpoint.clone() },false)?
     let add = std.json.Cursor.new(report)
@@ -140,13 +171,21 @@ fn develop(h: Harness, endpoint: str) -> str
     // prepare and test a new adapter, but it cannot authorize any device I/O.
     let unknown = mcp(h,.Developer,Call {action:"investigate",target:endpoint.clone()},false)?
     let initial = std.json.Cursor.new(unknown).field("investigation_id")?.as_str()?
+    let goal = Call {action:"goal",target:initial.clone(),capability:REQUIRED,input:INTENT}
+    let _ = mcp(h,.Developer,goal,true)?
     let _ = cli(h,["permit",initial.clone()])?
     let _ = mcp(h,.Developer,Call {action:"probe",target:initial.clone()},false)?
+    let _ = mcp(h,.Other,goal,true)?
+    let missing = mcp(h,.Developer,goal,false)?
+    let early = goal_state(missing,"research",false)?
+    blocked(h,["goal_result",initial.clone(),early.clone(),"works"])?
+    blocked(h,["package_preview",initial.clone(),early])?
     let detail = r#"{"detail":"Channel scale requires a dedicated SCPI read adapter.","source":"https://www.rigol.com/dam/global/downloads/brochures/en/program-guide/oscilloscopes/DS1000Z_ProgrammingGuide_EN.pdf#page=30"}"#
     let _ = mcp(h,.Developer,Call {action:"finding",target:initial.clone(),capability:"ch1.scale.read",input:"buildable",expected:detail},false)?
     let _ = cli(h,["build_plan",initial.clone(),"ch1.scale.read"])?
     let plan = mcp(h,.Developer,Call {action:"report",target:initial.clone()},false)?
     expect(std.json.Cursor.new(plan).field("build_requested")?.as_str()?=="ch1.scale.read","agent sees requested development")?
+    let _ = goal_state(plan,"build",false)?
     no_access(h)?
     let spec = mcp(h,.Developer,Call { action:"adapter_spec" },false)?
     let schema = std.json.Cursor.new(spec)
@@ -169,6 +208,8 @@ fn develop(h: Harness, endpoint: str) -> str
            "preview exact command and LF terminator")?
     let access = Call { action:"request_access",target:endpoint.clone(),input:"rigol-ds1054z",capability:"ch1.scale.read" }
     expect(mcp(h,.Developer,access,true)?.contains("unready"),"unattested draft cannot request access")?
+    let use = Call {action:"use_adapter",target:initial.clone(),input:"rigol-ds1054z"}
+    let _ = mcp(h,.Developer,use,true)?
     let note = mcp(h,.Developer,Call {
         action:"draft_record",target:"rigol-ds1054z",capability:"ch1.scale.read",
         input:"https://www.rigol.com/dam/global/downloads/brochures/en/program-guide/oscilloscopes/DS1000Z_ProgrammingGuide_EN.pdf#page=30",
@@ -182,12 +223,16 @@ fn develop(h: Harness, endpoint: str) -> str
     expect(std.json.Cursor.new(proof).field("stage")?.as_str()? == "review","attest the fixture")?
     access.target=initial.clone()
     let _ = mcp(h,.Developer,access,true)?
-    let _ = cli(h,["end",initial.clone()])?
-    let study = mcp(h,.Developer,Call {action:"investigate",target:endpoint.clone(),input:"rigol-ds1054z"},false)?
+    let _ = mcp(h,.Other,use,true)?
+    let study = mcp(h,.Developer,use,false)?
     let sid = std.json.Cursor.new(study).field("investigation_id")?.as_str()?
+    expect(sid!=initial && std.json.Cursor.new(study).field("stage")?.as_str()?=="pending",
+           "switching adapters requires a new investigation")?
+    let _ = mcp(h,.Developer,Call {action:"probe",target:sid.clone()},true)?
     let _ = cli(h,["permit",sid.clone()])?
     let findings = mcp(h,.Developer,Call {action:"probe",target:sid.clone()},false)?
     expect(findings.contains("ch1.scale.read") && !findings.contains(endpoint),"inspection lists the tested draft privately")?
+    let _ = goal_state(findings,"permission",false)?
     access.target=sid.clone()
     let request = mcp(h,.Developer,access,false)?
     let pending = std.json.Cursor.new(request)
@@ -195,7 +240,82 @@ fn develop(h: Harness, endpoint: str) -> str
     expect(!id.is_empty() && pending.field("stage")?.as_str()? == "pending" &&
            !pending.field("live_verified")?.as_bool()?,"pending owner approval")?
     no_access(h)?
-    id.clone()
+    Proposal {initial:initial.clone(),request:id.clone()}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PackageFile { path: str, content: str }
+
+// Validate the complete proposal, including what would actually leave this
+// workspace. No publishing credentials or external services are used.
+fn inspect_package(raw: str, id: str, token: str) -> str needs { std.sys.Fs }
+    fails { std.json.Bad, Mismatch } {
+    let preview = std.json.Cursor.new(raw)
+    expect(!preview.field("submitted")?.as_bool()?,"preview unexpectedly submitted")?
+    let files = preview.field("files")?.decode<Vec<PackageFile>>()?
+    let bytes = std.json.encode(files)
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bytes)))
+    expect(preview.field("sha256")?.as_str()? == digest,"preview hash does not bind the exact files")?
+    let root = "packages/rigol-ds1054z"
+    expect(files.len()==4 && files[0].path=="catalog/rigol-ds1054z.json" &&
+           files[1].path=="$root/README.md" && files[2].path=="$root/permissions.json" &&
+           files[3].path=="$root/fixtures.json","unexpected or incomplete contribution")?
+    let manifest = std.sys.Fs.read_text("examples/rigol-ds1054z/manifest.json") ?? ""
+    expect(files[0].content==manifest && files[1].content.contains(REQUIRED) &&
+           files[1].content.contains(":CHANnel1:SCALe?"),"manifest or usage instructions missing")?
+    let permissions = std.json.Cursor.new(files[2].content)
+    let actions = permissions.field("actions")?
+    let first = actions.index(0)?
+    expect(permissions.field("adapter")?.as_str()?=="rigol-ds1054z" && permissions.field("transport")?.as_str()?=="network" &&
+           first.field("id")?.as_str()?==REQUIRED && first.field("op")?.as_str()?=="line.request" &&
+           first.field("value")?.as_str()?==":CHANnel1:SCALe?" && actions.next_elem()?.is_some() && actions.next_elem()?.is_none(),
+           "permission list differs from reviewed action")?
+    let fixtures = std.json.Cursor.new(files[3].content)
+    let fixture = fixtures.index(0)?
+    let output = fixture.field("expected")?.as_str()?
+    expect(fixture.field("action")?.as_str()?==REQUIRED && !output.is_empty() &&
+           fixture.field("input")?.as_str()?.trim()==output && fixtures.next_elem()?.is_some() && fixtures.next_elem()?.is_none(),
+           "missing a standalone synthetic line fixture")?
+    for private in [id.clone(),token.clone(),"private lab notebook","127.0.0.1","tcp:","bench-agent","@scope",
+                    "rigol.com","Programming Guide","dedicated SCPI","offline fixtures passed","2.500000e-01","1.000000e+00","2.000000e-01"] {
+        expect(!bytes.contains(private),"private test data reached contribution files")?
+    }
+    move digest
+}
+
+fn contribution(h: Harness, initial: str, sid: str, report: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    let token = goal_state(report,"confirm",false)?
+    let goal = std.json.Cursor.new(report).field("goal")?
+    expect(!goal.field("question")?.as_str()?.is_empty() &&
+           goal.field("steps")?.index(0)?.field("target")?.as_str()?=="@scope","missing end-user confirmation")?
+    let _ = mcp(h,.Other,Call {action:"report",target:sid.clone()},true)?
+    let _ = mcp(h,.Developer,Call {action:"goal_result",target:sid.clone(),capability:token.clone(),input:"works"},true)?
+    blocked(h,["goal_result",sid.clone(),initial.clone(),"works"])?
+    blocked(h,["package_preview",sid.clone(),token.clone()])?
+    let confirmed = cli(h,["goal_result",sid.clone(),token.clone(),"works"])?
+    expect(goal_state(confirmed,"complete",true)?==token &&
+           std.json.Cursor.new(confirmed).field("goal")?.field("package_state")?.as_str()?=="offered",
+           "owner confirmation must offer a private preview")?
+    for action in ["package_preview","package_decline","package_submit"] {
+        let _ = mcp(h,.Developer,Call {action:action.clone(),target:sid.clone(),capability:token.clone()},true)?
+    }
+    blocked(h,["package_preview",sid.clone(),initial.clone()])?
+    blocked(h,["package_preview",initial.clone(),token.clone()])?
+    let preview = cli(h,["package_preview",sid.clone(),token.clone()])?
+    let digest = inspect_package(preview,sid,token)?
+    let decision = mcp(h,.Developer,Call {action:"report",target:sid.clone()},false)?
+    expect(std.json.Cursor.new(decision).field("goal")?.field("package_state")?.as_str()?=="previewed" &&
+           !decision.contains("README.md"),"agent should see preview status, not private files")?
+    let repeated = cli(h,["package_preview",sid.clone(),token.clone()])?
+    expect(inspect_package(repeated,sid,token)?==digest,"unchanged preview must be reproducible")?
+    let declined = cli(h,["package_decline",sid.clone(),token.clone()])?
+    expect(goal_state(declined,"complete",false)?==token &&
+           std.json.Cursor.new(declined).field("goal")?.field("package_state")?.as_str()?=="declined",
+           "decline must preserve the owner's goal confirmation")?
+    blocked(h,["package_preview",sid.clone(),token])?
 }
 
 fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock }
@@ -206,11 +326,14 @@ fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sy
         std.sys.Fs.write("${h.dir}/$path",std.sys.Fs.read(path)?)?
     }
     let endpoint = "tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
-    let id = develop(h,endpoint)?
+    let plan = develop(h,endpoint)?
+    let id = plan.request
     let review = cli(h,["review",id.clone()])?
     let details = std.json.Cursor.new(review)
     let proposal = details.field("request")?
-    expect(details.field("request_id")?.as_str()? == id && proposal.field("adapter")?.as_str()? == "rigol-ds1054z" &&
+    let sid = proposal.field("investigation")?.as_str()?
+    expect(details.field("request_id")?.as_str()? == id && details.field("intent")?.as_str()? == INTENT &&
+           proposal.field("adapter")?.as_str()? == "rigol-ds1054z" &&
            proposal.field("only")?.as_str()? == "ch1.scale.read" && proposal.field("endpoint")?.as_str()? == endpoint &&
            details.field("requested_actions")?.index(0)?.field("value")?.as_str()? == ":CHANnel1:SCALe?",
            "owner review names the draft, endpoint and actual command")?
@@ -225,6 +348,10 @@ fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sy
     no_access(h)?
     let approved = cli(h,["allow",id.clone(),"scope"])?
     expect(!std.json.Cursor.new(approved).field("live_verified")?.as_bool()?,"approval alone cannot verify hardware")?
+    let before = mcp(h,.Developer,Call {action:"report",target:sid.clone()},false)?
+    let early = goal_state(before,"test",false)?
+    blocked(h,["goal_result",sid.clone(),early.clone(),"works"])?
+    blocked(h,["package_preview",sid.clone(),early.clone()])?
     expect_idle(h)?
 
     expect(mcp(h,.Scoped,Call { action:"adapter_spec" },true)?.contains("outside"),"scoped server rejects development")?
@@ -243,12 +370,14 @@ fn exercise(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sy
     expect(result.field("target")?.as_str()? == "@scope" && result.field("adapter")?.as_str()? == "rigol-ds1054z" &&
            result.field("capability")?.as_str()? == "ch1.scale.read" && result.field("value")?.as_str()? == "2.500000e-01" &&
            result.field("evidence")?.as_str()? == "transport_reply","independent instrument response")?
-    let sid = proposal.field("investigation")?.as_str()?
     let report = mcp(h,.Developer,Call {action:"report",target:sid.clone()},false)?
     expect(std.json.Cursor.new(report).field("capabilities")?.index(0)?.field("status")?.as_str()?=="verified" &&
         !report.contains("2.500000e-01"),"installed draft keeps its investigation and excludes values")?
+    blocked(h,["goal_result",sid.clone(),early,"works"])?
+    contribution(h,plan.initial,sid,report)?
     let _ = cli(h,["revoke","@scope"])?
     let _ = cli(h,["end",sid.clone()])?
+    let _ = cli(h,["end",plan.initial.clone()])?
     expect(mcp(h,.Scoped,read,true)?.contains("connection missing"),"revoked MCP invoke must fail")?
     let replay = std.sys.Process.run_status(command(h,["allow",id.clone(),"another"]))?
     expect(replay.status == .Code { code: 1 } && replay.stderr.contains("consumed"),"request cannot be replayed")?
@@ -271,7 +400,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
             Mismatch { check } => { std.sys.Stdio.eprintln("Onboarding failed: $check"); return 1 }
             _ => ?
         }
-        std.sys.Stdio.write_out("Offline MCP draft, owner approval, scoped SCPI loopback and revocation passed.\n")?
+        std.sys.Stdio.write_out("MCP goal, offline draft, approved SCPI read, owner confirmation, private preview and revocation passed.\n")?
         0
     }
 }

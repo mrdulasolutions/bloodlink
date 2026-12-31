@@ -96,6 +96,7 @@ fn device_report(s: State, d: DeviceReport, mut v: ui.View<Msg>) {
         }
         return
     }
+    goal_view(s.pane,d,mut v)
     v.col("facts",card(mut v)) { v =>
         v.row("heading",ui.Box.row(10.0)) { v =>
             heading(mut v,"heading","What the agent can see")
@@ -105,6 +106,7 @@ fn device_report(s: State, d: DeviceReport, mut v: ui.View<Msg>) {
         if !d.authorized_targets.is_empty() {
             mono(mut v,"aliases","Approved connections   ${std.text.join(d.authorized_targets,", ")}")
         }
+        if !d.summary.is_empty() { caption(mut v,"summary",d.summary) }
         caption(mut v,"snapshot","These results describe previous checks. Each new action requires a current grant.")
         if d.visible.is_empty() { caption(mut v,"none","No observations reported yet.") }
         for i in 0..d.visible.len() { caption(mut v,"fact$i",d.visible[i]) }
@@ -113,11 +115,11 @@ fn device_report(s: State, d: DeviceReport, mut v: ui.View<Msg>) {
             mono(mut v,"seen$i","${o.capability}   ·   ${o.evidence}   ·   ${age(s.now,o.observed_at)}")
         }
     }
-    heading(mut v,"actions","What this adapter can do")
+    heading(mut v,"actions",if d.goal.is_some() {"Actions for this goal"} else {"What this adapter can do"})
     let count = 0u64
     let choices = false
     for f in d.capabilities {
-        if f.status=="buildable" || f.status=="investigating" || f.status=="unsupported" { continue }
+        if f.status=="buildable" || f.status=="investigating" || f.status=="unsupported" || !goal_feature(d,f.id) { continue }
         if selectable(f) && !choices {
             choices = true
             caption(mut v,"tip","Choose actions to review. The agent can only use actions marked allowed.")
@@ -155,6 +157,9 @@ fn action_review(pane: RequestPane, review: AccessReview, mut v: ui.View<Msg>) {
     let req = review.request
     v.col("effects",card(mut v)) { v =>
         heading(mut v,"heading","Choose actions for one hour")
+        if !review.intent.is_empty() {
+            v.text_box("intent","Goal · ${review.intent}",.Fill,.Hug,face(mut v,TEXT,14.0,ui.FACE_SEMIBOLD))
+        }
         caption(mut v,"safety","Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation.")
         mono(mut v,"adapter","${review.full_manifest.name}   ·   ${review.full_manifest.version}   ·   ${req.source}")
         if req.source != "installed" { caption(mut v,"install","Approval installs this adapter in your workspace.") }

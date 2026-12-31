@@ -1,0 +1,181 @@
+namespace bloodlink
+
+priv fn test_goal(report: str) -> GoalPlan fails {std.json.Bad} {
+    std.json.Cursor.new(report).field("goal")?.decode<GoalPlan>()?
+}
+
+test "a private video and audio goal requests engineering without activating media" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        // Inject a completed inspection fixture. No Bluetooth calls.
+        let raw=r#"{"schema":2,"id":"mentra-live","version":"0.3.0","name":"Mentra Live","transport":"ble","actions":[{"id":"device.inspect","op":"ble.inspect","value":""}]}"#
+        std.sys.Fs.make_dir_all("catalog")?
+        std.sys.write_text("catalog/mentra-live.json",raw)?
+        let _=rebuild_index("catalog")?
+        let selector=if std.os.target() is .MacOs {"ble:00000000-1212-3434-5656-000000000000"} else {"AA:BB:CC:00:01:02"}
+        let start=Request {action:"investigate",input:"mentra-live",target:selector.clone()}
+        let id=study_id(start_study(start,"assistant")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let .Some(fake)=active_study(id,"assistant") else {assert false; return}
+        fake.completed=true
+        fake.inspected=true
+        save_study(id,fake)?
+        let report=investigation_call(Request {action:"report",target:id.clone()},"assistant")?
+        assert report.contains("What would you like to do with your Mentra Live?")
+        let req=Request {action:"goal",target:id.clone(),input:"Let my agent see and hear what I am doing.",capability:"camera.stream,microphone.stream"}
+        let result=investigation_call(req,"assistant")?
+        assert !result.contains(selector)
+        let plan=test_goal(result)?
+        assert plan.stage=="driver" && !plan.offer_package && plan.steps.len()==2
+        assert plan.steps[0].id=="camera.stream" && plan.steps[0].detail.contains("live video")
+        assert plan.steps[1].id=="microphone.stream" && plan.steps[1].state=="driver"
+        let none=Vec.new<PackageFile>()
+        assert decide_goal(["goal_result",id.clone(),plan.token.clone(),"works"],mut none)?.starts_with("Error:")
+        assert connections(OWNER)?=="[]"
+        let bridge=r#"{"schema":2,"id":"media-bridge","name":"Example bridge","version":"1.0.0","transport":"network","actions":[{"id":"camera.stream","op":"bridge.call","value":""},{"id":"microphone.stream","op":"bridge.call","value":""}]}"#
+        let _=install_definition(bridge,"")?
+        let now=test_goal(investigation_call(req,"assistant")?)?
+        assert now.stage=="resolve" && now.steps[0].candidates.contains("media-bridge")
+        let handoff=Request {action:"use_adapter",target:id.clone(),input:"media-bridge"}
+        assert investigation_call(handoff,"assistant")?.starts_with("Error:")
+        handoff.action="use_bridge"
+        handoff.expected="tcp:192.0.2.80:4555"
+        assert investigation_call(handoff,"other")?.starts_with("Error:")
+        let child=study_id(investigation_call(handoff,"assistant")?)?
+        let .Some(next)=active_study(child,"assistant") else {assert false;return}
+        assert next.goal_data.intent==req.input && !next.permitted && !next.completed && !next.inspected
+        assert next.subject.agent=="assistant" && next.subject.transport=="network"
+        assert next.goal_data.required.len()==2 && next.goal_data.confirmed.is_empty()
+        assert connections(OWNER)?=="[]"
+    }
+}
+
+test "goals are idempotent, reject malformed actions and invalidate older requests" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let _=install_definition(study_meter(),"")?
+        let id=study_id(start_study(propose_meter(),"lab")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"lab")?
+        let req=Request {action:"goal",target:id.clone(),input:"Read the meter."}
+        for ids in ["","read,read","read,","read, reset","read..value","read.","../read","@desk"] {
+            req.capability=ids.clone()
+            assert investigation_call(req,"lab")?.starts_with("Error:")
+        }
+        req.capability="read"
+        let plan=test_goal(investigation_call(req,"lab")?)?
+        let rid=proposal_id(request_access_as(Request {action:"request_access",target:id.clone(),input:"meter",capability:"read"},"lab")?)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert test_goal(investigation_call(req,"lab")?)?.token==plan.token
+        assert owner_request(["review",rid.clone()])?.contains("Read the meter.")
+        req.input="I need a different outcome."
+        assert test_goal(investigation_call(req,"lab")?)?.token!=plan.token
+        assert owner_request(["allow",rid,"meter"])?.starts_with("Error:")
+        assert connections(OWNER)?=="[]"
+    }
+}
+
+test "a package needs fresh replies, local acceptance, exact preview and one explicit submission" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle,http.Client.Stub(.empty())} {
+        std.sys.Fs.make_dir_all("catalog")?
+        std.sys.write_text("catalog/meter.json",fixture_manifest())?
+        let _=rebuild_index("catalog")?
+        let raw=r#"{"schema":2,"id":"lab-reader","name":"Lab Reader","version":"1.0.0","transport":"network","actions":[{"id":"level.read","op":"line.request","value":"LEVEL?"}]}"#
+        let cases=r#"[{"action":"level.read","input":"137\n","expected":"137"}]"#
+        assert !propose_draft("lab-reader",raw,cases).starts_with("Error:")
+        let note=Request {action:"draft_record",target:"lab-reader",capability:"level.read",input:"https://example.org/manual",expected:"Private note"}
+        assert !agent_draft(note).starts_with("Error:")
+        let proof=Request {action:"draft_attest",target:"lab-reader",capability:"level.read",input:"Offline test with a private value"}
+        assert !agent_draft(proof).starts_with("Error:")
+        let start=Request {action:"investigate",input:"lab-reader",target:"tcp:192.0.2.4:8099"}
+        let id=study_id(start_study(start,"desk")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"desk")?
+        let req=Request {action:"goal",target:id.clone(),input:"Read a private sample.",capability:"level.read"}
+        let _=investigation_call(req,"desk")?
+        let rid=proposal_id(request_access_as(Request {action:"request_access",target:id.clone(),input:"lab-reader",capability:"level.read"},"desk")?)?
+        let _=owner_request(["allow",rid,"lab"])?
+        let .Some(link)=resolve_connection("@lab")? else {assert false;return}
+        let probe=Request {action:"report",target:"@lab"}
+        assert investigation_call(probe,"another")?.starts_with("Error:")
+        let files=Vec.new<PackageFile>()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        note_success(link.profile_key,"level.read","transport_reply")
+        let first=test_goal(investigation_call(probe,"desk")?)?
+        assert first.stage=="confirm"
+        let retry=test_goal(decide_goal(["goal_result",id.clone(),first.token.clone(),"retry"],mut files)?)?
+        assert retry.stage=="test" && !retry.offer_package
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        note_success(link.profile_key,"level.read","transport_reply")
+        let checked=test_goal(investigation_call(probe,"desk")?)?
+        assert checked.token!=first.token
+        assert decide_goal(["goal_result",id.clone(),first.token,"works"],mut files)?.starts_with("Error:")
+        let complete=test_goal(decide_goal(["goal_result",id.clone(),checked.token.clone(),"works"],mut files)?)?
+        assert complete.offer_package && files.is_empty()
+        let expected=registry_digest(std.json.encode(contribution_files(link.adapter,registry_digest(raw))))
+        let send:Vec<str>=["package_submit",id.clone(),expected.clone(),"--submit"]
+        assert decide_goal(send,mut files)?.starts_with("Error:")
+        let inspect=decide_goal(["package_preview",id.clone(),checked.token],mut files)?
+        assert inspect.contains(expected) && files.is_empty()
+        assert decide_goal(["package_submit",id.clone(),expected.clone()],mut files)?.starts_with("Error:")
+        assert decide_goal(["package_submit",id.clone(),registry_digest("other"),"--submit"],mut files)?.starts_with("Error:")
+        let path=".local/sdk/lab-reader/fixtures.json"
+        std.sys.write_text(path,"[]")?
+        assert decide_goal(send,mut files)?.starts_with("Error:") && files.is_empty()
+        std.sys.write_text(path,cases)?
+        assert decide_goal(send,mut files)?=="lab-reader"
+        assert files.len()==4 && registry_digest(std.json.encode(files))==expected
+        let again=Vec.new<PackageFile>()
+        assert decide_goal(send,mut again)?.starts_with("Error:") && again.is_empty()
+        let body=contribution_tree("example",files,"{}")
+        assert !body.contains("Private") && !body.contains("private") && !body.contains("192.0.2.") && !body.contains("137")
+        let items=std.json.Cursor.new(body).field("tree")?
+        for i in 0..files.len() {
+            assert items.index(i)?.field("path")?.as_str()?==files[i].path
+            assert items.index(i)?.field("content")?.as_str()?==files[i].content
+        }
+        assert items.index(4)?.field("path")?.as_str()?=="catalog/index.json"
+        assert (try items.index(5)).is_err()
+        let rev="59d51635439026e406001a4731ef0e8bca894c19"
+        let repo="/repos/mrdulasolutions/bloodlink-registry"
+        let base="/mrdulasolutions/bloodlink-registry/$rev/catalog"
+        let pr="https://github.com/mrdulasolutions/bloodlink-registry/pull/123"
+        http.ClientStubCtrl.on_get("/user",200,r#"{"login":"mrdulasolutions"}"#)
+        http.ClientStubCtrl.on_get("$repo/git/ref/heads/main",200,"{\"object\":{\"sha\":\"$rev\"}}")
+        http.ClientStubCtrl.on_get("$repo/git/commits/$rev",200,"{\"tree\":{\"sha\":\"$rev\"},\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_get("$base/index.json",200,"{\"meter\":\"${registry_digest(fixture_manifest())}\"}")
+        http.ClientStubCtrl.on_get("$base/meter.json",200,fixture_manifest())
+        http.ClientStubCtrl.on_post("$repo/git/trees",201,"{\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_post("$repo/git/commits",201,"{\"sha\":\"$rev\"}")
+        http.ClientStubCtrl.on_post("$repo/git/refs",201,"{}")
+        http.ClientStubCtrl.on_post("$repo/pulls",201,"{\"html_url\":\"$pr\"}")
+        std.sys.Fs.make_dir_all("work")?
+        assert submit_files("work","lab-reader",files,"stub")?==pr
+        finish_submission(id,true)?
+        assert test_goal(investigation_call(probe,"desk")?)?.package_state=="submitted"
+        assert decide_goal(send,mut again)?.starts_with("Error:")
+    }
+}
+
+test "a second task can request an unasked action but respects a refusal" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let _=install_definition(study_meter(),"")?
+        let id=study_id(start_study(propose_meter(),"lab")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"lab")?
+        let req=Request {action:"goal",target:id.clone(),input:"Read the meter.",capability:"read"}
+        let _=investigation_call(req,"lab")?
+        let ask=Request {action:"request_access",target:id.clone(),input:"meter",capability:"read"}
+        let first=proposal_id(request_access_as(ask,"lab")?)?
+        let _=owner_request(["allow",first,"desk"])?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        req.input="Reset the meter."
+        req.capability="reset"
+        let next=test_goal(investigation_call(req,"lab")?)?
+        assert next.stage=="permission" && next.steps[0].target.is_empty()
+        ask.capability="reset"
+        let second=proposal_id(request_access_as(ask,"lab")?)?
+        let _=owner_request(["deny",second])?
+        assert test_goal(investigation_call(req,"lab")?)?.stage=="restricted"
+        let .Some(route)=resolve_connection("@desk")? else {assert false;return}
+        assert route.adapter.actions.len()==1 && route.adapter.actions[0].id=="read"
+    }
+}

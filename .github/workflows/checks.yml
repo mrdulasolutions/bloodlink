@@ -48,15 +48,22 @@ jobs:
           blood test
           mkdir -p BloodLink.app/Contents/MacOS
           blood build --opt 1 -o BloodLink.app/Contents/MacOS/BloodLink
+          codesign --force --sign - BloodLink.app
+          codesign --verify --strict BloodLink.app
       - name: Package tested binaries and repository files
         run: |
           mkdir dist
           git ls-files -z > "$RUNNER_TEMP/contents"
           printf '%s\0' bloodlink lamp-simulator >> "$RUNNER_TEMP/contents"
           if [ "$RUNNER_OS" = macOS ]; then
-            printf '%s\0' desktop/BloodLink.app/Contents/MacOS/BloodLink >> "$RUNNER_TEMP/contents"
+            printf '%s\0' desktop/BloodLink.app/Contents/MacOS/BloodLink desktop/BloodLink.app/Contents/_CodeSignature/CodeResources >> "$RUNNER_TEMP/contents"
           fi
           tar -czf "dist/bloodlink-$PLATFORM.tar.gz" --null -T "$RUNNER_TEMP/contents"
+          if [ "$RUNNER_OS" = macOS ]; then
+            mkdir "$RUNNER_TEMP/verify"
+            tar -xzf "dist/bloodlink-$PLATFORM.tar.gz" -C "$RUNNER_TEMP/verify"
+            codesign --verify --strict "$RUNNER_TEMP/verify/desktop/BloodLink.app"
+          fi
           cd dist
           shasum -a 256 "bloodlink-$PLATFORM.tar.gz" > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

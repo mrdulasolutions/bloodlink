@@ -1,0 +1,151 @@
+namespace console
+
+const STUDY_ID: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const EVIDENCE_TOKEN: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const FILE_DIGEST: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+fn example_plan(stage: str, package_state: str) -> str {
+    let plan = GoalPlan {
+        intent:"Tell me how much battery is left in my glasses.", required:["battery.read"],
+        stage:stage.clone(), token:EVIDENCE_TOKEN, package_state:package_state.clone(),
+        offer_package:package_state=="offered" || package_state=="previewed",
+        question:if stage=="confirm" {"Did the result do what you wanted?"} else {""},
+        next:"Explain the reply and any limitations.",
+        steps:[GoalStep {id:"battery.read",state:if stage=="permission" {"permission"} else {"verified"},
+            detail:"Read the reported charge level.",target:"@glasses",candidates:["sample-meter"]}]
+    }
+    let text = example_report().replace("\"study\"","\"$STUDY_ID\"")
+    text.replace("\"live_verified\":true","\"question\":\"Is the result useful?\",\"goal\":${std.json.encode(plan)}")
+}
+
+fn example_goal(stage: str, package_state: str) -> State {
+    let s = example_request("report",0)
+    let inbox = example_inbox("report").replace("\"study\"","\"$STUDY_ID\"")
+    s.pane = RequestPane {id:STUDY_ID}
+    replace_inbox(mut s,inbox)
+    let item = s.inbox[0].clone()
+    load_detail(mut s,item,example_plan(stage,package_state))
+    s
+}
+
+fn public_preview() -> str {
+    let files: Vec<PublicFile> = [
+        PublicFile {path:"catalog/sample-meter.json",content:r#"{"id":"sample-meter","version":"1.0.0"}"#},
+        PublicFile {path:"fixtures/sample-meter.json",content:"[\n  \"synthetic reply\"\n]"}
+    ]
+    let raw = std.json.encode(files)
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+    std.json.encode(PackagePreview {sha256:digest,submitted:false,files,destination:"mrdulasolutions/bloodlink-registry"})
+}
+
+test "goal limits the action checklist and the owner confirms only the displayed results" {
+    let s = example_goal("permission","none")
+    let row = s.inbox[0].clone()
+    assert !s.failed && s.pane.checked.is_empty()
+    s.pane.checked = ["device.inspect"]
+    assert request_args(s.pane,row,.Review,s.now).is_empty()
+    s.pane.checked = ["battery.read"]
+    assert request_args(s.pane,row,.Review,s.now)==["request_access",STUDY_ID,"mentra-live","battery.read"]
+    assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Works),s.now).is_empty()
+    load_detail(mut s,row,example_plan("permission","none").replace(EVIDENCE_TOKEN,FILE_DIGEST))
+    assert s.pane.checked.is_empty()
+    load_detail(mut s,row,example_plan("confirm","none"))
+    assert request_args(s.pane,row,.Goal(FILE_DIGEST,.Works),s.now).is_empty()
+    assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Retry),row.expires).is_empty()
+    assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Preview),s.now).is_empty()
+    let works = request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Works),s.now)
+    let retry = request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Retry),s.now)
+    assert works==["goal_result",STUDY_ID,EVIDENCE_TOKEN,"works"]
+    assert retry==["goal_result",STUDY_ID,EVIDENCE_TOKEN,"retry"]
+    finish_request(mut s,retry,example_plan("test","none").replace(EVIDENCE_TOKEN,FILE_DIGEST))
+    assert !s.failed
+    finish_request(mut s,works,example_plan("complete","none"))
+    assert !s.failed && s.pane.preview.is_none() && s.copy.is_empty()
+    load_detail(mut s,row,example_plan("complete","none"))
+    assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Works),s.now).is_empty()
+    assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Decline),s.now).is_empty()
+}
+
+test "a preview stays local and a decline or stale goal removes the submission instructions" {
+    let s = example_goal("complete","offered")
+    let row = s.inbox[0].clone()
+    assert !s.failed && s.pane.preview.is_none()
+    let preview = request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Preview),s.now)
+    let digest = response_field(public_preview(),"sha256")
+    let decline = request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Decline),s.now)
+    assert preview==["package_preview",STUDY_ID,EVIDENCE_TOKEN]
+    assert decline==["package_decline",STUDY_ID,EVIDENCE_TOKEN]
+    finish_request(mut s,preview,public_preview())
+    assert !s.failed && s.copy.is_empty()
+    load_detail(mut s,row,example_plan("complete","previewed"))
+    assert s.pane.preview.is_some()
+    assert submission_command(s.pane,digest)=="./bloodlink package_submit $STUDY_ID $digest --submit"
+    assert submission_command(s.pane,STUDY_ID).is_empty()
+    load_detail(mut s,row,example_plan("complete","previewed").replace(EVIDENCE_TOKEN,FILE_DIGEST))
+    assert s.pane.preview.is_none() && submission_command(s.pane,digest).is_empty()
+    load_detail(mut s,row,example_plan("complete","offered"))
+    finish_request(mut s,preview,public_preview().replace(digest,"bad digest"))
+    assert s.failed && s.pane.preview.is_none()
+    finish_request(mut s,preview,public_preview().replace("synthetic reply","modified content"))
+    assert s.failed && s.pane.preview.is_none()
+    finish_request(mut s,preview,public_preview().replace("false","true"))
+    assert s.failed && s.pane.preview.is_none()
+    finish_request(mut s,preview,public_preview())
+    finish_request(mut s,decline,example_plan("complete","declined"))
+    assert !s.failed && s.pane.preview.is_none() && s.copy.is_empty()
+    for status in ["declined","submitting","submitted"] {
+        load_detail(mut s,row,example_plan("complete",status))
+        assert request_args(s.pane,row,.Goal(EVIDENCE_TOKEN,.Preview),s.now).is_empty()
+        assert submission_command(s.pane,digest).is_empty()
+    }
+}
+
+test "goal controls and package details fit the minimum native window" {
+    let scene = ui.Scene.open<Msg>(2048,880.0,605.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let body = ui.key("root").child("body")
+    for mode in ["ask","confirm","offered","files","json","declined","submitted"] {
+        let s = if mode=="ask" {example_request("report",0)}
+            else if mode=="confirm" {example_goal("confirm","none")}
+            else if mode=="files" || mode=="json" {example_goal("complete","previewed")}
+            else {example_goal("complete",mode)}
+        if mode=="files" || mode=="json" {
+            finish_request(mut s,["package_preview",STUDY_ID,EVIDENCE_TOKEN],public_preview())
+            s.pane.raw_json = mode=="json"
+        }
+        assert !s.failed
+        scene.invalidate()
+        let _ = scene.step_with(s,mut window,ui.OutlineText{},draw)
+        let key = body.child("request-${s.pane.id}")
+        let scroll = scene.rect_of(key) ?? ui.Rect.zero()
+        let control = if mode=="ask" {key.child("ask").child("question")}
+            else if mode=="confirm" {key.child("goal").child("result").child("works")}
+            else if mode=="offered" {key.child("offer").child("actions").child("preview")}
+            else if mode=="files" {key.child("preview").child("file1").child("content")}
+            else if mode=="json" {key.child("preview").child("json")}
+            else {key.child("outcome").child("heading")}
+        let box = scene.rect_of(control) ?? ui.Rect.zero()
+        assert box.x >= scroll.x && box.right() <= scroll.right() && box.h>10.0
+        if mode!="ask" {
+            assert scene.rect_of(key.child("finding-device.inspect")).is_none()
+            assert scene.rect_of(key.child("goal").child("step0").child("candidates")).is_some()
+        }
+        if mode=="files" || mode=="json" { assert scene.rect_of(key.child("preview").child("command")).is_some() }
+        else { assert scene.rect_of(key.child("preview")).is_none() }
+    }
+}
+
+test "a goal-linked action review shows the intent while keeping permissions unchecked" {
+    let s = example_request("report",1)
+    let row = s.inbox[1].clone()
+    let data = example_review(false).replace("\"request_id\":","\"intent\":\"Read the brightness.\",\"request_id\":")
+    load_detail(mut s,row,data)
+    assert !s.failed && s.pane.checked.is_empty() && request_args(s.pane,row,.Allow,s.now).is_empty()
+    let scene = ui.Scene.open<Msg>(2048,880.0,605.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s,mut window,ui.OutlineText{},draw)
+    let key = ui.key("root").child("body").child("request-access").child("effects").child("intent")
+    assert scene.rect_of(key).is_some()
+}

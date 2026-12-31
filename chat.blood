@@ -72,7 +72,7 @@ fn add_from_report(plan: PublicResearch, move report: Discovery, selected: bool)
     } else if state == "choose" {
         "Ask which device to use. Repeat add_offline with the selected local endpoint in input. Never put a selector into a search."
     } else {
-        "Describe the candidate and ask to investigate. Use investigate with the chosen selector in target and a matching adapter ID in input, or omit input for metadata only. Stop until the owner permits. Then probe with the investigation ID, compare public documentation, record findings and show the report. Ask which actions to permission or build. Use request_access with the investigation ID, adapter ID and only selected actions. Wait for local approval. Check connections before invoking."
+        "Describe the candidate and ask to investigate. Use investigate with the chosen selector in target and a matching adapter ID in input, or omit input for metadata only. Stop until the owner permits. Then probe with the investigation ID, compare public documentation, record findings and show the report. Ask what the user wants to do. Map the outcome to action IDs with goal before using request_access. Follow the returned steps. Wait for local approval. Check connections before invoking."
     }
     "{\"stage\":\"$state\",\"research\":${std.json.encode(plan)},\"local_matches\":${std.json.encode(matches)},\"catalog_valid\":${report.catalog_valid},\"bluetooth_error\":${std.json.encode(report.bluetooth_error)},\"next\":${std.json.encode(next)},\"live_verified\":false}"
 }
@@ -92,7 +92,7 @@ fn chat_device_as(req: Request, agent: str) -> str needs { std.sys.Fs, BlueBus, 
         let approved = products_for(model,agent)?
         if !approved.is_empty() {
             let stage = if approved.len() > 1 { "choose" } else { "approved" }
-            return "{\"stage\":\"$stage\",\"research\":${std.json.encode(plan)},\"connections\":${std.json.encode(approved)},\"live_verified\":false,\"next\":\"Confirm the intended connection if ambiguous. Check the sources and call capabilities on the chosen @target. Verify only the authorized operation before reporting it works.\"}"
+            return "{\"stage\":\"$stage\",\"research\":${std.json.encode(plan)},\"connections\":${std.json.encode(approved)},\"live_verified\":false,\"next\":\"Confirm ambiguous matches. Ask what the user wants to do with this device. Resume report or goal on the chosen @target when its investigation is active. Otherwise start a fresh investigation for new capabilities. Check the grant before any operation.\"}"
         }
     }
     let report = discovery_as(req.input,model,agent)?

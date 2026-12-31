@@ -22,6 +22,14 @@ An investigation binds an endpoint, adapter digest, label and creation time. A p
 
 The request ID binds the adapter digest, private endpoint, capability list, baud, evidence and creation time. The queue holds up to 64 pending files. Requests expire after 15 minutes and expired entries are removed as new requests arrive. Source links and summaries are supplied by the agent. Test evidence establishes fixture behavior only. Check the full definition because the owner may install it while restricting a particular connection to fewer capabilities. A failed connection can leave a reviewed definition installed. Revoke active connections separately.
 
+## Goals and optional sharing
+
+The host agent translates the user's request into a short private intent and explicit capability IDs. A goal grants no access. The intent is stored in the investigation and returned to its agent and local owner. Keep sensitive details out of it. Do not use intent text in online searches.
+
+Only the owner can confirm an outcome, ask for new results, preview, decline or submit. A changed goal invalidates its pending requests. Existing grants expire independently. Check their scope and revoke unused grants. A bridge response alone cannot establish the physical effect of the operation.
+
+The [package workflow](docs/goals.md#offer-a-contribution) includes the exact manifest, generated documentation and permissions, and newly synthesized tests. It never copies the private fixtures, readings, notes, agent label or goal into those files. Manifest names and commands can contain identifying data even when automatic checks pass. Examine every byte before submitting. A public submission can create a GitHub fork, branch, commit and pull request with the contributor's account. The registry catalog index covers manifests. Review the accompanying files separately.
+
 ## Device connections
 
 Review each manifest and the receiving device before granting access. Fixed requests can change state. A bridge receives agent-controlled input and must validate it independently. Never pass it to a shell. Serial and TCP selectors identify endpoints that can be reused by a different device. Revoke grants before changing hardware. Reading from a serial port may change control signals on open.

@@ -1,0 +1,159 @@
+namespace bloodlink
+
+@derive(std.Json)
+struct PackageFile { path: str, content: str }
+
+@derive(std.Json)
+priv struct PackagePermissions { adapter: str, transport: str, actions: Vec<Operation> }
+
+// The manifest must travel byte-for-byte. Reject questionable public fields
+// instead of redacting the reviewed commands. Owner review is still necessary.
+priv fn public_package_label(text: str) -> bool {
+    let label = public_product(text)
+    if label.is_empty() { return false }
+    let flat = label.replace("-","").replace(" ","")
+    for marker in ["secret","password","passwd","passphrase","pwd","token","apikey","auth","bearer","credential",
+                   "accesskey","private","githubpat","ghp","sklive","skproj","akia","ssid","localhost","macbook",
+                   "hostname","machineid","deviceid","serialnumber","serialno","macaddress","username","owner",
+                   "ttyusb","ttyacm","ttys","ttyama","ttyths","usbserial","usbmodem","rfcomm"] {
+        if flat.contains(marker) { return false }
+    }
+    if flat.len()==12 && usb_hex(flat,12) { return false }
+    !label.starts_with("sk-") && !label.ends_with("-local") && !label.contains("-local-")
+}
+
+// A small fixed command header such as *IDN?, :CHANnel1:SCALe? or STOP.
+// No argument payloads, endpoint syntax, paths, or composite commands.
+priv fn public_command(value: str) -> bool {
+    let start = if value.starts_with(":") || value.starts_with("*") { 1u64 } else { 0u64 }
+    let end = if value.ends_with("?") { value.len()-1 } else { value.len() }
+    if start >= end { return false }
+    let header = value[start..end].clone()
+    let parts = header.split(":")
+    if parts.len()>4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len()>16 { return false }
+        let s = std.text.ascii_lower_str(part)
+        if s.byte(0)<97 || s.byte(0)>122 { return false }
+        for c in s.chars() {
+            if !(c>=97 && c<=122) && !(c>=48 && c<=57) && c!=95 { return false }
+        }
+        if s=="usb" || s=="serial" || s=="tcp" || s=="ble" || s=="user" || s=="pass" || s=="key" { return false }
+    }
+    public_package_label(header.replace(":","-").replace("_","-"))
+}
+
+priv fn public_definition(a: Adapter) -> bool {
+    if !public_package_label(a.id) || !public_package_label(a.name) { return false }
+    for op in a.actions {
+        if !public_package_label(op.id.replace(".","-").replace("_","-")) { return false }
+        if op.op=="line.request" {
+            if !public_command(op.value) { return false }
+        } else if op.op=="binary.request" {
+            // Limit automatic packaging to short binary opcodes. Longer blobs
+            // and encoded text can embed arbitrary addresses and credentials.
+            let pair = op.value.split(":")
+            let bytes = std.enc.hex_decode_vec(pair[0]) ?? []
+            if bytes.is_empty() || bytes.len()>4 { return false }
+            let binary = false
+            for b in bytes { if b<32 || b>126 { binary=true } }
+            if !binary { return false }
+        } else if op.op!="line.read" && op.op!="line.stream" && op.op!="binary.read" &&
+                  op.op!="bridge.call" && op.op!="usb.field" { return false }
+    }
+    true
+}
+
+// The installed registry record takes precedence over drafts during dispatch.
+// For publication, require both records and independently check the draft proofs.
+priv fn package_evidence(a: Adapter, manifest: str) -> bool needs {std.sys.Fs} {
+    let root = ".local/sdk/${a.id}"
+    if !sdk_dir(".local/sdk",false) || !sdk_dir(root,false) { return false }
+    if sdk_read("$root/manifest.json",16384) != manifest { return false }
+    let cases = sdk_read("$root/fixtures.json",65536)
+    if sdk_read("$root/agent.pin",128)!=agent_draft_pin(manifest,cases) || sdk_conform(a,cases).starts_with("Error:") {
+        return false
+    }
+    for op in a.actions {
+        let note = sdk_read("$root/${op.id}.source.json",12288)
+        let .Ok(source) = try std.json.decode<SdkNote>(note) else { return false }
+        let raw = sdk_read("$root/${op.id}.proof.json",524288)
+        let .Ok(proof) = try std.json.decode<SdkProof>(raw) else { return false }
+        if proof.manifest!=manifest || proof.fixtures!=cases || proof.note!=note ||
+           proof.summary.trim().is_empty() || proof.summary.len()>500 ||
+           source.finding.trim().is_empty() || source.finding.len()>1000 ||
+           !source.source.starts_with("https://") || source.source.len()<=8 || source.source.len()>1024 { return false }
+    }
+    true
+}
+
+// Build both sides of each example without reading any of the private cases.
+priv fn package_fixture(op: Operation) -> SdkFixture {
+    let sample = SdkFixture {action:op.id.clone(),input:"",expected:""}
+    if op.op=="line.read" || op.op=="line.request" {
+        sample.input="0.125\r\n"
+        sample.expected="0.125"
+    } else if op.op=="bridge.call" {
+        sample.input="{\"value\":\"example\"}\n"
+        sample.expected="example"
+    } else if op.op=="line.stream" {
+        let lines = Vec.new<str>()
+        for i in 0..stream_count(op.value,16) { lines.push("$i") }
+        sample.input="${std.text.join(lines,"\n")}\n"
+        sample.expected=std.json.encode(lines)
+    } else if op.op=="usb.field" {
+        sample.input=r#"{"vendor_id":"ffff","product_id":"0001","product":"Example","interfaces":["00","ff"]}"#
+        sample.expected=if op.value=="vendor_id" { "ffff" } else if op.value=="product_id" { "0001" }
+            else if op.value=="product" { "Example" } else { r#"["00","ff"]"# }
+    } else if op.op=="binary.read" || op.op=="binary.request" {
+        let count=binary_reply_size(op.op,op.value)
+        sample.input=std.text.repeat("A5",count)
+        sample.expected=std.text.repeat("a5",count)
+    }
+    sample
+}
+
+priv fn package_readme(a: Adapter) -> str {
+    let doc = "# ${a.name}\n\nAdapter `${a.id}`, version ${a.version}, uses the `${a.transport}` transport.\n\n"
+    doc.push("## Operations and permissions\n\nReview each command and its effects before granting an agent access. An approved action can be repeated until revocation or expiry.\n\n")
+    doc.push("| Capability | Operation | Fixed value | Effect |\n| --- | --- | --- | --- |\n")
+    let rows=implemented_rows(a,[],[],[],false)
+    if rows.len()!=a.actions.len() { return "" }
+    for i in 0..a.actions.len() {
+        let op=a.actions[i]
+        let value=if op.value.is_empty() { "None" } else { "`${op.value}`" }
+        doc.push("| `${op.id}` | `${op.op}` | $value | ${rows[i].detail} |\n")
+    }
+    doc.push("\n## Limitations\n\nThe examples in `fixtures.json` use synthetic replies to check offline decoding. They establish no physical device identity, firmware compatibility or command safety. Check the device documentation and endpoint independently.\n")
+    if a.transport=="serial" { doc.push("\nConfirm the baud rate. Opening a serial port may reset some devices.\n") }
+    if a.transport=="network" { doc.push("\nUse a trusted TCP endpoint. The transport provides no encryption or device authentication.\n") }
+    if a.transport=="usb" { doc.push("\nUSB fields come from Linux system descriptors and depend on what the device reports.\n") }
+    doc.push("\n## Offline check\n\nFrom the registry root, run `bloodlink-sdk test-file catalog/${a.id}.json packages/${a.id}/fixtures.json`.\n")
+    doc
+}
+
+// The investigation stores only the manifest digest. Resolve the active
+// installed bytes again. No disk writes or network effects.
+fn contribution_files(a: Adapter, manifest: str) -> Vec<PackageFile> needs {std.sys.Fs} {
+    if !usb_hex(manifest,64) || !valid_adapter_id(a.id) || bundled_adapter(a.id) ||
+       !sdk_dir(".local",false) || !sdk_dir(".local/registry",false) { return [] }
+    let raw = registered_bytes(a.id) ?? ""
+    if registry_digest(raw)!=manifest { return [] }
+    let .Some(parsed) = parse_adapter(raw) else { return [] }
+    if std.json.encode(parsed)!=std.json.encode(a) || !public_definition(parsed) ||
+       !package_evidence(parsed,raw) { return [] }
+    let cases = Vec.new<SdkFixture>()
+    for op in parsed.actions { cases.push(package_fixture(op)) }
+    let fixtures = std.json.encode(cases)
+    if fixtures.len()>65536 || sdk_conform(parsed,fixtures).starts_with("Error:") { return [] }
+    let readme=package_readme(parsed)
+    if readme.is_empty() { return [] }
+    let permissions = PackagePermissions {adapter:parsed.id.clone(),transport:parsed.transport.clone(),actions:parsed.actions.clone()}
+    let dir = "packages/${parsed.id}"
+    [
+        PackageFile {path:"catalog/${parsed.id}.json",content:move raw},
+        PackageFile {path:"$dir/README.md",content:move readme},
+        PackageFile {path:"$dir/permissions.json",content:std.json.encode(permissions)},
+        PackageFile {path:"$dir/fixtures.json",content:move fixtures},
+    ]
+}

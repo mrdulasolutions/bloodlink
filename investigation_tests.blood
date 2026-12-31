@@ -107,7 +107,7 @@ test "USB descriptor inspection uses a synthetic system inventory and omits priv
         assert investigation_call(probe,"lab")?.starts_with("Error:")
         let _ = owner_study(["permit",id.clone()])?
         let result = investigation_call(probe,"lab")?
-        assert std.json.Cursor.new(result).field("question")?.as_str()?.contains("device.inspect")
+        assert std.json.Cursor.new(result).field("question")?.as_str()?.contains("What would you like to do")
         assert !result.contains("Private Label") && !result.contains("1-3")
         assert result.contains("1234") && result.contains("5678") && result.contains("investigation_only")
         assert connections(OWNER)?=="[]"

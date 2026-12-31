@@ -1,0 +1,117 @@
+namespace console
+
+fn prompt(mut v: ui.View<Msg>, key: str, value: str) {
+    v.text_box(key,value,.Fill,.Hug,face(mut v,TEXT,15.0,ui.FACE_SEMIBOLD))
+}
+
+fn goal_label(state: str) -> str {
+    if state=="resolve" { return "Choose adapter" }
+    if state=="research" { return "Needs research" }
+    if state=="driver" { return "Needs driver" }
+    if state=="build" { return "Needs adapter" }
+    if state=="permission" { return "Needs approval" }
+    if state=="test" { return "Ready to test" }
+    if state=="verified" { return "Reply received" }
+    if state=="confirm" { return "Check result" }
+    if state=="complete" { return "Confirmed" }
+    state.replace("_"," ")
+}
+
+fn goal_view(pane: RequestPane, d: DeviceReport, mut v: ui.View<Msg>) {
+    let .Some(g) = d.goal else {
+        v.col("ask",card(mut v)) { v =>
+            let question = if d.question.is_empty() { "What would you like to do with this device?" } else { d.question.clone() }
+            prompt(mut v,"question",question)
+            caption(mut v,"hint","Tell your agent what you want the device to do. The agent can plan the steps and ask for access to each feature.")
+        }
+        return
+    }
+    v.col("goal",card(mut v)) { v =>
+        v.row("head",ui.Box.row(10.0)) { v =>
+            icon(mut v,"target",if g.stage=="complete" {GREEN} else {RED},17.0)
+            heading(mut v,"title","Your goal")
+            v.space()
+            badge(mut v,"stage",goal_label(g.stage),if g.stage=="complete" {GREEN} else {MUTED})
+        }
+        prompt(mut v,"intent",g.intent)
+        mono(mut v,"required","Requested features   ${std.text.join(g.required,", ")}")
+        for i in 0..g.steps.len() {
+            let step = g.steps[i]
+            v.rect("line$i",ui.Box{h:.Fixed(1.0),style:v.style(ui.Style{bg:.Some(rgb(LINE))})})
+            v.col("step$i",ui.Box.col(6.0)) { v =>
+                v.row("heading",ui.Box.row(10.0)) { v =>
+                    mono(mut v,"name","${i+1}.  ${step.id}")
+                    let tint = if step.state=="verified" || step.state=="complete" {GREEN} else {MUTED}
+                    badge(mut v,"state",goal_label(step.state),tint)
+                }
+                if !step.detail.is_empty() { caption(mut v,"detail",step.detail) }
+                if !step.target.is_empty() { mono(mut v,"target","Connection   ${step.target}") }
+                if !step.candidates.is_empty() { mono(mut v,"candidates","Adapter options   ${std.text.join(step.candidates,", ")}") }
+            }
+        }
+        let question = if g.question.is_empty() { d.question.clone() } else { g.question.clone() }
+        if !question.is_empty() && !can_package(g) { prompt(mut v,"question",question) }
+        else if g.stage=="confirm" { prompt(mut v,"question","Did the device do what you wanted?") }
+        if !g.next.is_empty() { caption(mut v,"next","Next for the agent   ·   ${g.next}") }
+        if g.stage=="confirm" && hex_digest(g.token) {
+            v.row("result",ui.Box.row(10.0)) { v =>
+                v.space()
+                button(mut v,"retry","Needs another try",false,.Request(.Goal(g.token.clone(),.Retry)))
+                button(mut v,"works","Yes, it worked",true,.Request(.Goal(g.token.clone(),.Works)))
+            }
+        }
+    }
+    if can_package(g) && hex_digest(g.token) {
+        v.col("offer",card(mut v)) { v =>
+            prompt(mut v,"heading",if g.question.is_empty() {"Share this adapter?"} else {g.question.clone()})
+            caption(mut v,"privacy","Sharing is optional. Preview the public files locally and check for private information. Only a separate owner command can submit them.")
+            v.row("actions",ui.Box.row(10.0)) { v =>
+                v.space()
+                button(mut v,"decline","Keep private",false,.Request(.Goal(g.token.clone(),.Decline)))
+                let label = if pane.preview.is_some() {"Refresh preview"} else {"Preview package"}
+                button(mut v,"preview",label,true,.Request(.Goal(g.token.clone(),.Preview)))
+            }
+        }
+        if same_preview(pane,d) {
+            if pane.preview is .Some(preview) { package_preview(pane,preview,mut v) }
+        }
+    } else if g.package_state=="declined" || g.package_state=="submitting" || g.package_state=="submitted" {
+        v.col("outcome",card(mut v)) { v =>
+            let outcome = if g.package_state=="declined" {"Kept private"}
+                else if g.package_state=="submitted" {"Package submitted"} else {"Submission in progress"}
+            heading(mut v,"heading",outcome)
+            if g.package_state=="declined" { caption(mut v,"detail","You declined sharing. The adapter remains available locally.") }
+        }
+    }
+}
+
+fn package_preview(pane: RequestPane, preview: LocalPreview, mut v: ui.View<Msg>) {
+    let pkg = preview.package
+    v.col("preview",card(mut v)) { v =>
+        v.row("heading",ui.Box.row(10.0)) { v =>
+            heading(mut v,"title","Public package preview")
+            v.space()
+            button(mut v,"format",if pane.raw_json {"Show files"} else {"Show JSON"},false,.Request(.ToggleJson))
+        }
+        if !pkg.destination.is_empty() { mono(mut v,"destination","GitHub   ·   ${pkg.destination}") }
+        caption(mut v,"scope","Submission creates a public GitHub branch and pull request with these files. The registry index is rebuilt on submission.")
+        mono(mut v,"digest","SHA-256   ${pkg.sha256}")
+        if pane.raw_json { mono(mut v,"json",preview.json) }
+        else {
+            for i in 0..pkg.files.len() {
+                let file = pkg.files[i]
+                prompt(mut v,"path$i",file.path)
+                v.col("file$i",ui.Box{pad:ui.Insets.all(12.0),style:v.style(ui.Style{bg:.Some(rgb(BG)),radius:9.0})}) { v =>
+                    mono(mut v,"content",file.content)
+                }
+            }
+        }
+        let cmd = submission_command(pane,pkg.sha256)
+        if !cmd.is_empty() {
+            heading(mut v,"submit","Optional submission")
+            caption(mut v,"how","Only if you approve this package for public review, run the following command from your BloodLink workspace.")
+            mono(mut v,"command",cmd)
+            button(mut v,"copy","Copy command",false,.Request(.CopyCommand(pkg.sha256.clone())))
+        }
+    }
+}

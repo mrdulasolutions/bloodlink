@@ -1,0 +1,242 @@
+namespace bloodlink
+
+// The host agent translates the user's words to capability IDs. This private
+// record is never an access grant, a research query or a contribution field.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DeviceGoal {
+    intent: str = ""
+    required: Vec<str> = []
+    started_ns: i64 = 0
+    confirmed: str = ""
+    preview: str = ""
+    decision: str = ""
+}
+
+@derive(std.Json)
+struct GoalStep {
+    id: str
+    state: str
+    detail: str
+    candidates: Vec<str> = []
+    target: str = ""
+}
+
+@derive(std.Json)
+struct GoalPlan {
+    intent: str
+    required: Vec<str>
+    steps: Vec<GoalStep>
+    stage: str
+    next: str
+    question: str
+    token: str
+    offer_package: bool = false
+    package_state: str = "none"
+}
+
+// Bind confirmation to the exact grants and post-goal replies. Never use
+// a service inspection or a previously saved value to satisfy a new goal.
+@derive(std.Json)
+struct GoalReceipt {
+    capability: str
+    target: str
+    grant: str
+    observed_ns: i64 = 0
+}
+
+fn goal_question(s: Investigation) -> str {
+    if !s.permitted { return "Allow this agent to investigate this device?" }
+    if !s.completed || !s.build_requested.is_empty() { return "" }
+    if s.subject.adapter.is_empty() { return "What would you like to do with this device?" }
+    "What would you like to do with your ${s.subject.model}?"
+}
+
+priv fn valid_intent(intent: str) -> bool {
+    if intent.trim().is_empty() || intent.len()>512 { return false }
+    for c in intent.chars() {
+        if c<32 || (c>=127 && c<=159) || (c>=8232 && c<=8238) || (c>=8294 && c<=8297) { return false }
+    }
+    true
+}
+
+priv fn feature_ids(raw: str) -> Vec<str> {
+    let ids = Vec.new<str>()
+    if raw.len()>1023 { return [] }
+    for id in raw.split(",") {
+        if !registry_identifier(id,true) || id.ends_with(".") || id.contains("..") ||
+            ids.contains(id) || ids.len()>=16 { return [] }
+        ids.push(id.clone())
+    }
+    ids
+}
+
+// Check the actual operations and transport. A shared capability name is a
+// review lead only. Never infer protocol compatibility or open the endpoint.
+fn bridge_candidate(s: Investigation,a: Adapter) -> bool {
+    if (a.transport!="network" && a.transport!="serial") || a.id==s.subject.adapter { return false }
+    for op in a.actions { if op.op!="bridge.call" { return false } }
+    return covers_goal(s,a)
+}
+
+priv fn covers_goal(s: Investigation,a: Adapter) -> bool {
+    for key in s.goal_data.required { if sdk_find(a,key)==a.actions.len() { return false } }
+    !s.goal_data.required.is_empty()
+}
+
+fn goal_candidate(s: Investigation, a: Adapter) -> bool {
+    if a.transport!=s.subject.transport || a.id==s.subject.adapter { return false }
+    if a.transport=="ble" && s.subject.adapter.is_empty() { return false }
+    if canonical_usb_id(a.id) {
+        if a.transport!="usb" { return false }
+        let fields=s.subject.endpoint.split(":")
+        if fields.len()!=4 || a.id!=std.text.ascii_lower_str("usb-${fields[1]}-${fields[2]}") { return false }
+    }
+    for op in a.actions {
+        if op.op=="literal" || op.op=="text.prefix" || op.op=="number.scale" { return false }
+    }
+    covers_goal(s,a)
+}
+
+priv fn goal_packages(s: Investigation, dir: str) -> Vec<Adapter> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let all = Vec.new<Adapter>()
+    let seen = std.Set.new<str>()
+    for a in move list_adapters()? {
+        let _ = seen.insert(a.id.clone())
+        if goal_candidate(s,a) || bridge_candidate(s,a) { all.push(move a) }
+    }
+    if !dir.is_empty() {
+        for file in std.sys.Fs.list(dir)? {
+            if file.name=="index.json" { continue }
+            let .Some(a)=parse_adapter(registry_text("$dir/${file.name}",16384)?) else { continue }
+            if !seen.contains(a.id) && (goal_candidate(s,a) || bridge_candidate(s,a)) { all.push(move a) }
+        }
+    }
+    move all
+}
+
+priv fn step_for(s: Investigation,key: str,rows: Vec<MapItem>,packages: Vec<Adapter>,receipts: Vec<GoalReceipt>) -> GoalStep {
+    let step=GoalStep {id:key.clone(),state:"research",detail:"Check the public model, firmware, protocol, permissions and side effects with a primary source."}
+    for row in rows {
+        if row.id!=key { continue }
+        step.detail=row.detail.clone()
+        if row.status=="unsupported" { step.state="unsupported"; return move step }
+        if row.permission!="unavailable" {
+            // A previous grant limits that alias. A new task can still request
+            // a different action unless the owner specifically declined it.
+            let refused=row.permission=="restricted" && s.declined.contains(key)
+            step.state=if refused { "restricted" } else { "permission" }
+            for receipt in receipts {
+                if receipt.capability!=key { continue }
+                step.target=receipt.target.clone()
+                step.state="test"
+                if receipt.observed_ns>s.goal_data.started_ns {
+                    step.state="verified"
+                    break
+                }
+            }
+            return move step
+        }
+        if row.status=="buildable" { step.state=if s.subject.transport=="ble" { "driver" } else { "build" } }
+    }
+    for candidate in packages {
+        if sdk_find(candidate,key)<candidate.actions.len() && step.candidates.len()<24 {
+            step.candidates.push(candidate.id.clone())
+        }
+    }
+    step.candidates.sort()
+    if !step.candidates.is_empty() {
+        step.state="resolve"
+        step.detail="Review these package definitions for actual compatibility before choosing one. A separate bridge needs its own owner-selected endpoint."
+    }
+    move step
+}
+
+priv fn goal_stage(steps: Vec<GoalStep>) -> str {
+    for state in ["unsupported","restricted","resolve","research","driver","build","permission","test"] {
+        for step in steps { if step.state==state { return state.clone() } }
+    }
+    "confirm"
+}
+
+priv fn goal_advice(stage: str) -> str {
+    if stage=="unsupported" { return "Explain the documented limitation. Discuss alternatives with the owner before revising this goal." }
+    if stage=="restricted" { return "Respect the owner's decision. Explain the missing permission and stop. Do not work around restrictions." }
+    if stage=="resolve" { return "Compare the listed packages with capabilities or catalog_review. Check transport, model, command effects and all required actions. Call use_adapter with the investigation ID and chosen adapter in input. For a separate bridge, call use_bridge with its own owner-provided selector in expected. Wait for a new inspection decision." }
+    if stage=="research" { return "Use only public model and protocol terms. Read primary documentation and record a finding for each missing capability. Confirm unsupported features or identify the required driver." }
+    if stage=="driver" { return "Explain which native driver or bridge is missing. Verify the platform SDK, consent, data destination and stop controls. Implement and test the driver offline, or prepare a bridge.call draft for a reviewed bridge. Then use_bridge with the approved bridge selector. Never send exploratory media commands." }
+    if stage=="build" { return "Check adapter_spec. Build the smallest compatible adapter covering the goal with draft, draft_test, draft_encode for streams, draft_record and draft_attest. Call use_adapter after offline checks. A new investigation and grant are required." }
+    if stage=="permission" { return "Explain the planned operations and effects. Request only the missing goal actions with request_access. Stop until the owner chooses a subset locally." }
+    if stage=="test" { return "Check capabilities on each listed target. Perform only the approved tests for this goal. Do not retry writes. Read report again after the results." }
+    if stage=="confirm" { return "Explain what actually responded and any limitations. Ask the owner to confirm the outcome in Requests. Replies alone cannot prove that the task worked." }
+    "The owner confirmed this outcome. Continue only at the owner's request."
+}
+
+fn plan_goal(id: str,s: Investigation,a: Adapter,rows: Vec<MapItem>,receipts: Vec<GoalReceipt>) -> GoalPlan
+    needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let g=s.goal_data
+    let dir=active_catalog()?
+    let packages=goal_packages(s,dir)?
+    let steps=Vec.new<GoalStep>()
+    for key in g.required { steps.push(step_for(s,key,rows,packages,receipts)) }
+    let token=registry_digest("$id/${g.started_ns}/${std.json.encode(g.intent)}/${std.json.encode(g.required)}/${std.json.encode(receipts)}")
+    let stage=goal_stage(steps)
+    if stage=="confirm" && token==g.confirmed { stage="complete" }
+    let next=goal_advice(stage)
+    let question=if stage=="confirm" { "Did the result do what you wanted?" }
+        else if stage=="permission" { "Which of these actions may I test for this task?" }
+        else if stage=="unsupported" || stage=="restricted" { "Would you like to change the goal?" }
+        else { "" }
+    let plan=GoalPlan {intent:g.intent.clone(),required:g.required.clone(),steps:move steps,
+        stage,token,next,question}
+    if plan.stage!="complete" { return move plan }
+    if !g.decision.is_empty() { plan.package_state=g.decision.clone(); return move plan }
+    // Offer only newly built packages whose entire public surface was
+    // exercised. Existing community adapters never need another submission.
+    if !s.reviewed_draft || dir.is_empty() || a.actions.len()!=g.required.len() || bundled_adapter(a.id) ||
+        std.sys.Fs.exists("$dir/${a.id}.json")? { return move plan }
+    if contribution_files(a,s.subject.manifest).is_empty() { return move plan }
+    plan.offer_package=true
+    plan.package_state=if g.preview.is_empty() { "offered" } else { "previewed" }
+    plan.question="Would you like to contribute this integration to BloodLink so other people can use it?"
+    plan.next="Offer a private preview in Requests. Explain the files, respect a decline and stop. Only the owner can submit the reviewed digest separately."
+    move plan
+}
+
+// Changing the goal invalidates pending proposals and prior confirmation,
+// without silently expanding or revoking an existing operating grant.
+fn set_goal(mut s: Investigation,req: Request) -> str needs {std.sys.Clock} {
+    if !s.permitted || !s.completed || !valid_intent(req.input) || !req.expected.is_empty() {
+        return "Error: after inspection supply a short private description of the user’s goal in input"
+    }
+    let ids=feature_ids(req.capability)
+    if ids.is_empty() { return "Error: map the user's goal to 1–16 unique action IDs in capability. Ask for clarification if unsure." }
+    let intent=req.input.trim()
+    if s.goal_data.intent==intent && std.json.encode(s.goal_data.required)==std.json.encode(ids) { return "" }
+    if s.goal_data.decision=="submitting" { return "Error: a contribution is being submitted" }
+    let prior=s.goal_data.started_ns
+    let started=std.sys.Clock.wall().ns
+    if !s.goal_data.intent.is_empty() && started<=prior { return "Error: retry after the system clock advances" }
+    let prior_decision=s.goal_data.decision.clone()
+    s.goal_data=DeviceGoal {intent:move intent,required:move ids,started_ns:started,decision:move prior_decision}
+    s.build_requested=""
+    ""
+}
+
+fn goal_binding(s: Investigation) -> str {
+    if s.goal_data.intent.is_empty() { return "" }
+    registry_digest("${s.goal_data.started_ns}/${std.json.encode(s.goal_data.intent)}/${std.json.encode(s.goal_data.required)}")
+}
+
+fn action_receipts(s: Investigation, r: Route, target: str, seen: Vec<Observation>, mut receipts: Vec<GoalReceipt>) {
+    for op in r.adapter.actions {
+        if !s.goal_data.required.contains(op.id) { continue }
+        let observed=0i64
+        for row in seen {
+            if row.capability==op.id && (row.evidence=="device_read" || row.evidence=="transport_reply" || row.evidence=="bridge_reply") {
+                observed=row.observed_ns
+            }
+        }
+        receipts.push(GoalReceipt {capability:op.id.clone(),target:target.clone(),grant:r.profile_key.clone(),observed_ns:observed})
+    }
+}

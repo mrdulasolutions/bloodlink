@@ -48,7 +48,7 @@ After local consent, use the returned `investigation_id` as `target`. A successf
 
 Mentra Live checks Bluetooth service and characteristic identifiers. Linux USB checks descriptors. Serial checks port presence without opening it. TCP checks address syntax only. Other Bluetooth devices get metadata review. A successful inspection grants no ongoing access.
 
-Explain `visible` facts and the `capabilities` list separately. Ask the returned `question` in the user's language. Only `permission: allowed` can be used through the corresponding live alias. Always check `capabilities @NAME` for the specific grant.
+Explain `visible` facts and the `capabilities` list separately. Ask the returned `question` in the user's language. Start with what the person wants to do. Wait for their answer. Call [`goal`](goals.md) with a private summary and the smallest set of required capabilities. Recheck `report` after test results or owner decisions. Only `permission: allowed` can be used through the corresponding live alias. Always check `capabilities @NAME` for the specific grant.
 
 | Status | What it means |
 |---|---|
@@ -65,7 +65,7 @@ For missing operations, the agent can add up to 16 findings per investigation. S
 {"action":"finding","target":"ID","capability":"level.read","input":"buildable","expected":"{\"detail\":\"The optional probe needs a separate bridge operation.\",\"source\":\"https://example.org/manual\"}"}
 ```
 
-The owner can select **Request build plan** or **Request research**, or use `./bloodlink build_plan ID level.read`. On the next `report` call the agent sees `build_requested` and instructions in `next`. The latest selection replaces the previous one. The agent works offline and reports required driver, bridge or fixture changes. A new adapter needs a new investigation before requesting live access. There is no background agent running inside the app.
+For a single development lead outside the goal workflow, the owner can select **Request build plan** or **Request research**, or use `./bloodlink build_plan ID level.read`. On the next `report` call the agent sees `build_requested` and instructions in `next`. The latest selection replaces the previous one. The agent works offline and reports required driver, bridge or fixture changes. Carry a goal into a new investigation with `use_adapter`, or `use_bridge` for a separate owner-selected endpoint. A new inspection decision and grant are required. There is no background agent running inside the app.
 
 An investigation expires an hour after consent. `end ID` closes the report and cancels linked pending requests. Revoke active grants separately. A development client can only read its own profile's reports and grants. Bare `mcp` retains the unlabeled profile and direct selector requests. A label is a local setting. Protect the working directory and keep owner commands outside the agent's reach.
 
@@ -143,10 +143,11 @@ The [Rigol example](../examples/rigol-ds1054z/README.md) shows a real manual, tw
 
 ## Hand off to the owner
 
-An agent can request access to a bundled or installed adapter, an active catalog candidate or a completed agent draft. Use only the requested capabilities. For example, after inspecting a pair of glasses, replace `ID` with the investigation ID.
+An agent can request access to a bundled or installed adapter, an active catalog candidate or a completed agent draft. Use only the requested capabilities. For example, after the user asks to check the battery, replace `ID` with the investigation ID.
 
 ```json
-{"action":"request_access","target":"ID","input":"mentra-live","capability":"device.inspect,battery.read"}
+{"action":"goal","target":"ID","input":"Check my battery percentage.","capability":"battery.read"}
+{"action":"request_access","target":"ID","input":"mentra-live","capability":"battery.read"}
 ```
 
 For serial connections, put the confirmed baud rate in `expected` as a decimal string. The default is 9600. Keep the endpoint local. Report just the proposed actions and the returned `request_id` to the owner. Stop at `pending`. No connection has been opened.
@@ -171,4 +172,4 @@ Requests expire in 15 minutes. Approval consumes the request, installs the revie
 {"action":"invoke","target":"@glasses","capability":"battery.read"}
 ```
 
-Report only actual replies and their evidence. The owner ends access with `./bloodlink revoke @glasses`. An expired or rejected request, changed evidence or failed approval requires a new request. See [connections](connections.md) for direct local setup and permission boundaries.
+Read `report ID` after testing. Report only actual replies and their evidence. When the goal reaches `confirm`, ask the owner to confirm the outcome in Requests. See [optional contributions](goals.md#offer-a-contribution). The owner ends access with `./bloodlink revoke @glasses`. An expired or rejected request, changed evidence or failed approval requires a new request. See [connections](connections.md) for direct local setup and permission boundaries.

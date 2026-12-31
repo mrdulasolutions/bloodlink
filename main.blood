@@ -8,7 +8,7 @@ fn agent_actions(scoped: bool) -> Vec<str> {
     let names: Vec<str> = ["connections","capabilities","invoke","verify","session","inspect","profile"]
     if !scoped {
         for key in ["add","add_offline","research","discover","onboard","draft","adapter_spec","draft_test","draft_encode",
-            "investigate","probe","report","finding","draft_record","draft_attest","catalog_review","request_access","devices","registry","workflow","loop","demo"] {
+            "goal","use_adapter","use_bridge","investigate","probe","report","finding","draft_record","draft_attest","catalog_review","request_access","devices","registry","workflow","loop","demo"] {
             names.push(key.clone())
         }
     }
@@ -23,7 +23,7 @@ fn execute(req:Request)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os
 
 fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Clock,http.Client} {
     if !allowed(req.action) {return "Error: unknown or local-only action"}
-    if req.action=="investigate" || req.action=="probe" || req.action=="report" || req.action=="finding" {
+    if req.action=="goal" || req.action=="use_adapter" || req.action=="use_bridge" || req.action=="investigate" || req.action=="probe" || req.action=="report" || req.action=="finding" {
         return investigation_call(req,agent) ?? "Error: investigation unavailable"
     }
     if req.action=="catalog_review" {
@@ -45,7 +45,7 @@ fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,Seri
 
 fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.6 | A device runtime for agents
+        return r#"BloodLink 0.7 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
   add_offline "PUBLIC MODEL" [SELECTOR]     Match locally without an online search
@@ -62,6 +62,13 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   inbox | permit ID | end ID               Review or end an investigation locally
   probe ID | report ID                     Inspect once or view evidence and grants
   finding ID CAPABILITY STATUS JSON        Record public research with detail and source
+  goal ID|@NAME "INTENT" IDS                     Plan a task with explicit capability IDs
+  use_adapter ID ADAPTER                   Carry the goal to a fresh inspection
+  use_bridge ID ADAPTER SELECTOR           Start a separate bridge inspection
+  goal_result ID TOKEN works|retry         Confirm the outcome or require fresh replies
+  package_preview ID TOKEN                 Review the exact proposed public files
+  package_decline ID TOKEN                 Keep this contribution private
+  package_submit ID SHA256 --submit        Submit the reviewed files for a registry PR
   build_plan ID CAPABILITY                 Request development without live permission
   request_access ID ADAPTER IDS [BAUD]     Propose specific actions after inspection
   review REQUEST_ID | deny REQUEST_ID       Inspect or reject an agent request locally
@@ -86,12 +93,12 @@ Usage: bloodlink COMMAND [ARGUMENTS]
 Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.6.0"}
+    if cmd=="--version" {return "BloodLink 0.7.0"}
     if cmd=="doctor" {
         let drivers: Vec<str> = ["serial","tcp","bridge"]
         if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
         if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live") }
-        return "{\"version\":\"0.6.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+        return "{\"version\":\"0.7.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
     }
     if cmd=="connect" && args.len()==2 && args[1]=="--help" {
         return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
@@ -106,6 +113,17 @@ Example for the simulated lamp, replacing PORT with the number printed by lamp-s
   bloodlink connections
   bloodlink mcp @monitor
   bloodlink revoke @monitor"#
+    }
+    if cmd=="goal_result" || cmd=="package_preview" || cmd=="package_decline" || cmd=="package_submit" {
+        return owner_goal(args)?
+    }
+    if cmd=="use_bridge" {
+        if args.len()!=4 { return "Error: use_bridge ID ADAPTER SELECTOR" }
+        return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args[2].clone(),expected:args[3].clone()})
+    }
+    if cmd=="goal" || cmd=="use_adapter" {
+        if (cmd=="goal" && args.len()!=4) || (cmd=="use_adapter" && args.len()!=3) { return "Error: goal ID INTENT IDS or use_adapter ID ADAPTER" }
+        return execute(Request {action:cmd.clone(),target:args[1].clone(),input:args[2].clone(),capability:args.get_cloned(3) ?? ""})
     }
     if cmd=="inbox" || cmd=="permit" || cmd=="end" || cmd=="build_plan" { return owner_study(args)? }
     if cmd=="investigate" {
@@ -156,5 +174,5 @@ pub fn main()->u8 fails {std.sys.IoError} {
 }
 
 test "only the local CLI can change permissions and install adapters" {
-    for s in ["connect","approve","revoke","review","allow","deny","publish","install","update","sdk","shell","activity","permissions","permit","end","inbox","build_plan","mentra","status"] {assert !allowed(s)}
+    for s in ["connect","approve","revoke","review","allow","deny","publish","install","update","sdk","shell","activity","permissions","permit","end","inbox","build_plan","goal_result","package_preview","package_decline","package_submit","mentra","status"] {assert !allowed(s)}
 }

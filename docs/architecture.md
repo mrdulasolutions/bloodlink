@@ -11,6 +11,13 @@ flowchart TD
   Consent --> Investigation
   Investigation --> Report
   Report --> Agent
+  Agent --> Goal
+  Goal --> Candidates
+  Candidates --> Draft
+  Observation --> Outcome
+  Outcome --> Owner
+  Owner --> Preview
+  Preview -->|Explicit submission| RegistryPR
   Agent --> Proposal
   Proposal --> Review
   Review --> Permission
@@ -38,6 +45,8 @@ flowchart TD
 |---|---|
 | [CLI](../main.blood) and [MCP](../mcp_server.blood) | Explicit agent action list. Owner commands stay local and scoped servers check each requested name |
 | [Investigation](../investigation.blood) and [inbox](../inbox.blood) | Pin the device and client, check permission, cache the inspection and queue owner decisions |
+| [Goal planner](../goals.blood) | Match all required capabilities against installed and catalog definitions. Bind owner confirmation to fresh replies under active grants |
+| [Outcome review](../goal_review.blood) and [package generator](../contribution.blood) | Check the goal token, reconstruct a public file list from the pinned definition and generated examples, and require a separate digest-bound owner submission |
 | [Capability map](../capability_map.blood) | Combine declared operations, successful replies, owner restrictions and source-linked research without creating grants |
 | [Core](../core.blood) | Resolve targets, check grants, route operations, label evidence and save per-target observations |
 | [Connections](../connections.blood) | Bind local endpoints to a manifest digest, selected capabilities and a one-hour expiry |

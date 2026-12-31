@@ -1,0 +1,109 @@
+namespace console
+
+@derive(std.Json)
+struct GoalStep { id: str, state: str, detail: str, candidates: Vec<str>, target: str }
+@derive(std.Json)
+struct GoalPlan {
+    intent: str, required: Vec<str>, stage: str, steps: Vec<GoalStep>, next: str, question: str,
+    offer_package: bool, package_state: str, token: str
+}
+
+@derive(std.Json)
+struct PublicFile { path: str, content: str }
+@derive(std.Json)
+struct PackagePreview { sha256: str, submitted: bool, files: Vec<PublicFile>, destination: str = "" }
+struct LocalPreview { token: str, package: PackagePreview, json: str }
+
+@derive(Copy, Eq)
+enum GoalDecision { Works, Retry, Preview, Decline }
+
+fn goal_feature(d: DeviceReport, id: str) -> bool {
+    if d.goal is .Some(g) { return g.required.contains(id) }
+    true
+}
+
+fn goal_token(d: DeviceReport) -> str {
+    if d.goal is .Some(g) { return g.token.clone() }
+    ""
+}
+
+fn hex_digest(value: str) -> bool {
+    if value.len()!=64 { return false }
+    for c in value.chars() {
+        if !((c>=48 && c<=57) || (c>=97 && c<=102)) { return false }
+    }
+    true
+}
+
+fn can_package(g: GoalPlan) -> bool {
+    g.offer_package && (g.package_state=="offered" || g.package_state=="previewed") && g.stage=="complete"
+}
+
+fn valid_preview(preview: PackagePreview) -> bool {
+    if preview.submitted || preview.files.is_empty() || !hex_digest(preview.sha256) { return false }
+    let raw = std.json.encode(preview.files)
+    preview.sha256 == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+}
+
+// Bind a click to the exact results displayed when the button was rendered.
+// The runtime checks this same token again when recording an owner decision.
+fn goal_args(d: DeviceReport, token: str, decision: GoalDecision) -> Vec<str> {
+    let .Some(g) = d.goal else { return [] }
+    if !hex_digest(token) || token!=g.token { return [] }
+    if g.stage=="confirm" && (decision==.Works || decision==.Retry) {
+        let verdict = if decision==.Works {"works"} else {"retry"}
+        return ["goal_result",d.investigation_id.clone(),token.clone(),verdict]
+    }
+    if !can_package(g) { return [] }
+    if decision==.Preview { return ["package_preview",d.investigation_id.clone(),token.clone()] }
+    if decision==.Decline { return ["package_decline",d.investigation_id.clone(),token.clone()] }
+    []
+}
+
+fn same_preview(pane: RequestPane, d: DeviceReport) -> bool {
+    let .Some(g) = d.goal else { return false }
+    let .Some(preview) = pane.preview else { return false }
+    pane.id == d.investigation_id && can_package(g) && g.package_state=="previewed" && g.token == preview.token
+}
+
+// Display and clipboard only. The app never invokes this owner command.
+fn submission_command(pane: RequestPane, digest: str) -> str {
+    let .Some(d) = pane.findings else { return "" }
+    let .Some(preview) = pane.preview else { return "" }
+    if !same_preview(pane,d) || !hex_digest(pane.id) || !hex_digest(digest) ||
+        preview.package.sha256 != digest || !valid_preview(preview.package) { return "" }
+    "./bloodlink package_submit ${pane.id} $digest --submit"
+}
+
+fn finish_goal(mut s: State, args: Vec<str>, result: str) {
+    s.pane.preview = .None
+    s.pane.raw_json = false
+    if args[0]=="package_preview" {
+        if (try std.json.decode<PackagePreview>(result)) is .Ok(preview) {
+            if s.pane.id==args[1] && valid_preview(preview) {
+                let json = std.json.format_pretty(result) ?? result.clone()
+                s.pane.preview = .Some(LocalPreview {token:args[2].clone(),package:move preview,json:move json})
+                report(mut s,"Local preview ready. Nothing has been submitted.",false)
+                return
+            }
+        }
+    } else if (try std.json.decode<DeviceReport>(result)) is .Ok(d) {
+        if d.investigation_id==args[1] && s.pane.id==args[1] {
+            if d.goal is .Some(g) {
+                if args[0]=="package_decline" && g.package_state=="declined" && g.token==args[2] {
+                    report(mut s,"Package declined. Nothing has been submitted.",false)
+                    return
+                }
+                if args[0]=="goal_result" && args[3]=="works" && g.stage=="complete" && g.token==args[2] {
+                    report(mut s,"You confirmed that the device did what you wanted.",false)
+                    return
+                }
+                if args[0]=="goal_result" && args[3]=="retry" && g.token!=args[2] {
+                    report(mut s,"Retry requested. Tell the agent what needs to change.",false)
+                    return
+                }
+            }
+        }
+    }
+    report(mut s,if result.starts_with("Error:") {result.clone()} else {"Could not confirm this result. Refresh the report and try again."},true)
+}

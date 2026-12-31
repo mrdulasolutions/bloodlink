@@ -15,7 +15,8 @@ struct Observation { capability: str, evidence: str, observed_at: i64 }
 struct DeviceReport {
     investigation_id: str, agent: str, stage: str, model: str, transport: str, adapter: str,
     observed_at: i64, visible: Vec<str>, capabilities: Vec<Finding>, next: str, build_requested: str,
-    observations: Vec<Observation>, authorized_targets: Vec<str>
+    observations: Vec<Observation>, authorized_targets: Vec<str>,
+    summary: str = "", question: str = "", goal: Option<GoalPlan> = .None
 }
 
 @derive(std.Json)
@@ -34,7 +35,7 @@ struct Evidence { tests: EvidenceTests, fixtures_sha256: str, sources: Vec<Evide
 struct AccessReview {
     request_id: str, request: Scope, grant_seconds: i64, requested_actions: Vec<Action>,
     stream_requests: Vec<Wire>, full_manifest: Adapter, offline_evidence: Option<Evidence>,
-    action_details: Vec<Finding>
+    action_details: Vec<Finding>, intent: str = ""
 }
 
 struct RequestPane {
@@ -44,9 +45,14 @@ struct RequestPane {
     checked: Vec<str> = []
     access: Option<AccessReview> = .None
     findings: Option<DeviceReport> = .None
+    preview: Option<LocalPreview> = .None
+    raw_json: bool = false
 }
 
-enum RequestEvent { Open(str), Choose(str), Name(str), Baud(str), Permit, End, Build(str), Review, Allow, Deny }
+enum RequestEvent {
+    Open(str), Choose(str), Name(str), Baud(str), Permit, End, Build(str), Review, Allow, Deny,
+    Goal(str, GoalDecision), ToggleJson, CopyCommand(str)
+}
 
 fn pending_count(s: State) -> u64 {
     let n = 0u64
@@ -61,6 +67,7 @@ fn selectable(f: Finding) -> bool {
 
 fn can_review(d: DeviceReport, selected: Vec<str>) -> bool {
     for cap in selected {
+        if !goal_feature(d,cap) { return false }
         let found = false
         for f in d.capabilities { if f.id == cap && selectable(f) { found = true } }
         if !found { return false }
@@ -99,7 +106,14 @@ fn load_detail(mut s: State, item: InboxItem, json: str) {
         if (try std.json.decode<DeviceReport>(json)) is .Ok(d) {
             if d.investigation_id == item.id && d.agent == item.agent && d.stage == item.stage &&
                 d.adapter == item.adapter && d.transport == item.transport {
+                if s.pane.findings is .Some(previous) {
+                    if goal_token(previous) != goal_token(d) { s.pane.checked = [] }
+                }
                 if !can_review(d,s.pane.checked) { s.pane.checked = [] }
+                if s.pane.preview.is_some() && !same_preview(s.pane,d) {
+                    s.pane.preview = .None
+                    if !s.failed { s.note = "" }
+                }
                 s.pane.findings = .Some(move d)
                 return
             }
@@ -159,6 +173,7 @@ fn request_args(p: RequestPane, row: InboxItem, e: RequestEvent, now: i64) -> Ve
         if e is .Permit && row.stage == "pending" { return ["permit",id.clone()] }
         let .Some(d) = p.findings else { return [] }
         if d.investigation_id != id || d.stage != row.stage || d.agent != row.agent { return [] }
+        if e is .Goal(token,decision) { return goal_args(d,token,decision) }
         if e is .Build(cap) {
             for f in d.capabilities {
                 if f.id == cap && (f.status == "buildable" || f.status == "investigating") {
@@ -194,7 +209,9 @@ fn finish_request(mut s: State, args: Vec<str>, result: str) {
     let cmd = args[0]
     let stage = response_field(result,"stage")
     let same = response_field(result,"investigation_id") == args[1]
-    if cmd == "permit" && same && stage == "permitted" {
+    if cmd == "goal_result" || cmd == "package_decline" || cmd == "package_preview" {
+        finish_goal(mut s,args,result)
+    } else if cmd == "permit" && same && stage == "permitted" {
         report(mut s,"Investigation allowed. Device actions require separate approval.",false)
     } else if cmd == "end" && same && stage == "ended" {
         s.pane = RequestPane {}
@@ -226,6 +243,18 @@ fn handle_request(mut s: State, move e: RequestEvent) needs { std.sys.Process, s
     if e is .Choose(cap) { toggle(mut s.pane.checked,cap); return }
     if e is .Name(name) { s.pane.name = name.clone(); return }
     if e is .Baud(rate) { s.pane.baud = rate.clone(); return }
+    if e is .ToggleJson { s.pane.raw_json = !s.pane.raw_json; return }
+    if e is .CopyCommand(digest) {
+        let cmd = submission_command(s.pane,digest)
+        for row in s.inbox {
+            if row.id==s.pane.id && row.expires > std.sys.Clock.wall().ns / 1000000000 && !cmd.is_empty() {
+                s.copy = cmd.clone()
+                return
+            }
+        }
+        report(mut s,"Refresh the package preview before copying the command.",true)
+        return
+    }
     let args = Vec.new<str>()
     for row in s.inbox {
         if row.id == s.pane.id { args = request_args(s.pane,row,e,std.sys.Clock.wall().ns / 1000000000) }

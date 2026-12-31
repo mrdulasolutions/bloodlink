@@ -8,6 +8,8 @@ Run `./bloodlink research "Mentra Live"` for public sources without scanning nea
 
 Start a [named development client](onboarding.md#ask-to-investigate) and ask it to connect your glasses. A matching advertisement is a candidate. The owner can authorize service discovery in **Requests**. A successful inspection shows the service and characteristics below. Select only the actions you want the agent to use, review their effects and approve them under a local alias.
 
+For “see and hear what I’m doing,” clarify whether the user wants a photo (`camera.capture`) or a live stream (`camera.stream`). Treat microphone audio (`microphone.stream`) as a separate capability. See the [goal example](goals.md#plan-the-work).
+
 The report links [camera](https://docs.mentraglass.com/bluetooth-sdk/camera-streaming), [audio](https://docs.mentraglass.com/bluetooth-sdk/audio) and [event](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/api-reference.md#react-native-events) documentation as development leads. Check [host support](https://docs.mentraglass.com/bluetooth-sdk/macos), firmware and privacy controls before implementing a driver. These capabilities cannot be granted in this adapter. The [model comparison](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/hardware-integration.md#model-differences) lists no built-in display for Live.
 
 ## Run against one device

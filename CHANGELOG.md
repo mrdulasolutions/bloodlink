@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 preview
+
+- Ask what the user wants to accomplish. Keep each goal private and resolve the required actions against the current adapter, installed packages and the local registry.
+- Carry a goal into a fresh adapter or bridge investigation. Review intent and command effects before allowing live access.
+- Require fresh evidence for every action and ask the owner to confirm the result or request another test.
+- Offer eligible new adapters for voluntary contribution. Preview exact files and generated synthetic fixtures locally, decline, or submit the reviewed digest through a separate owner command.
+
 ## 0.6.0 preview
 
 - Give each development client its own profile with `mcp --agent LABEL`. Bare MCP continues to see unlabeled grants.

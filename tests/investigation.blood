@@ -143,6 +143,26 @@ fn prepare(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Net }
     let _ = owner(h,["install","lamp-bridge"])?
 }
 
+// A matching capability is a candidate for review, never an automatic grant.
+fn resolve_known(h: Harness) needs { std.sys.Process, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    let endpoint = "tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
+    let start = tool(h,"assistant",.Metadata,Call {action:"investigate",target:endpoint})?
+    let id = std.json.Cursor.new(start).field("investigation_id")?.as_str()?
+    let _ = owner(h,["permit",id.clone()])?
+    let _ = tool(h,"assistant",.Metadata,Call {action:"probe",target:id.clone()})?
+    let report = tool(h,"assistant",.Metadata,Call {action:"goal",target:id.clone(),
+        input:"Read the brightness of this lamp.",capability:"brightness.read"})?
+    let goal = std.json.Cursor.new(report).field("goal")?
+    let candidates = goal.field("steps")?.index(0)?.field("candidates")?.decode<Vec<str>>()?
+    expect(goal.field("stage")?.as_str()?=="resolve" && candidates.contains("lamp-bridge") &&
+           !goal.field("offer_package")?.as_bool()?,"missing matching lamp package")?
+    let _ = tool(h,"assistant",.Denied,Call {action:"use_adapter",target:id.clone(),input:"tcp-instrument"})?
+    expect(owner(h,["connections"])?=="[]","adapter selection created a grant")?
+    let _ = owner(h,["end",id.clone()])?
+    let _ = tool(h,"assistant",.Denied,Call {action:"use_adapter",target:id.clone(),input:"lamp-bridge"})?
+}
+
 fn isolated(h: Harness, other: str, id: str) needs { std.sys.Process, std.sys.Clock, std.sys.Net }
     fails { std.sys.IoError, std.json.Bad, Failure } {
     expect(tool(h,other,.Metadata,Call {action:"connections"})?=="[]","another profile discovered the grant")?
@@ -150,6 +170,26 @@ fn isolated(h: Harness, other: str, id: str) needs { std.sys.Process, std.sys.Cl
     let _ = tool(h,other,.Denied,Call {action:"capabilities",target:"@panel"})?
     let _ = tool(h,other,.Denied,Call {action:"invoke",target:"@panel",capability:"brightness.read"})?
     let _ = tool(h,other,.Denied,Call {action:"session",target:"@panel",input:r#"[{"capability":"brightness.read","input":""}]"#})?
+}
+
+// One verified action must never satisfy a goal that also needs a denied one.
+fn partial(h: Harness, id: str, report: str) needs { std.sys.Process, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, Failure } {
+    let goal = std.json.Cursor.new(report).field("goal")?
+    let steps = goal.field("steps")?
+    expect(goal.field("stage")?.as_str()?=="restricted" && !goal.field("offer_package")?.as_bool()? &&
+           steps.index(0)?.field("id")?.as_str()?=="brightness.read" && steps.index(0)?.field("state")?.as_str()?=="verified" &&
+           steps.index(1)?.field("id")?.as_str()?=="brightness.set" && steps.index(1)?.field("state")?.as_str()?=="restricted",
+           "partial read must leave the write unverified and restricted")?
+    let token = goal.field("token")?.as_str()?
+    for action in ["goal_result","package_preview"] {
+        let args: Vec<str> = [action.clone(),id.clone(),token.clone()]
+        if action=="goal_result" { args.push("works") }
+        let out = std.sys.Process.run_status(command(h,args))?
+        expect(out.status==.Code {code:1} && out.stdout.is_empty() && out.stderr.starts_with("Error:"),
+               "partial goal unexpectedly allowed $action")?
+        idle(h,action)?
+    }
 }
 
 fn exercise(h: Harness, agent: str) needs { std.sys.Process, std.sys.Clock, std.sys.Net }
@@ -197,6 +237,12 @@ fn exercise(h: Harness, agent: str) needs { std.sys.Process, std.sys.Clock, std.
         expect(std.json.Cursor.new(handoff).field("build_requested")?.as_str()? == "extra.read","owner task missing from report")?
         status(handoff,"extra.read","buildable","unavailable")?
     }
+    let goal = Call {action:"goal",target:id.clone(),input:"Read my lamp brightness and adjust it to 91.",
+        capability:access.capability.clone()}
+    let _ = tool(h,"other",.Denied,goal)?
+    let planned = tool(h,agent,.Metadata,goal)?
+    expect(std.json.Cursor.new(planned).field("goal")?.field("stage")?.as_str()?=="permission",
+           "a lamp goal requires operational permission")?
     let request = tool(h,agent,.Metadata,access)?
     let rid = std.json.Cursor.new(request).field("request_id")?.as_str()?
     in_inbox(h,rid,"access",agent)?
@@ -232,6 +278,16 @@ fn exercise(h: Harness, agent: str) needs { std.sys.Process, std.sys.Clock, std.
     status(verified,"brightness.read","verified","allowed")?
     status(verified,"brightness.set","restricted","restricted")?
     status(verified,"extra.read","buildable","unavailable")?
+    partial(h,id,verified)?
+    if !agent.is_empty() {
+        let updated = tool(h,agent,.Metadata,Call {action:"goal",target:id.clone(),
+            input:"Read my lamp brightness again.",capability:"brightness.read"})?
+        let revised = std.json.Cursor.new(updated).field("goal")?
+        expect(revised.field("stage")?.as_str()?=="test" && !revised.field("offer_package")?.as_bool()?,
+               "a reply from an earlier task cannot confirm a new goal")?
+        let _ = tool(h,agent,.Denied,access)?
+        let _ = tool(h,agent,.Metadata,goal)?
+    }
     let _ = owner(h,["revoke","@panel"])?
     let _ = tool(h,session,.Denied,read)?
     expect(owner(h,["connections"])?=="[]","grant remains after revocation")?
@@ -258,6 +314,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         std.sys.Net.set_nonblocking(h.listener,true)?
         try {
             prepare(h)?
+            resolve_known(h)?
             exercise(h,"")?
             exercise(h,"assistant")?
         } catch {

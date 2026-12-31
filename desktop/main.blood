@@ -76,10 +76,12 @@ pub fn main() -> u8 {
         while step(mut r,mut s) {
             if r.open_error_count() > 0 { return 2 }
             if s.scanning { scan(mut r,mut s); r.invalidate_all() }
-            if s.copy && !config(s).is_empty() {
-                s.copy = false
-                let ok = ui.WindowHost.clipboard_write(r.window_handle(ui.app.MAIN),config(s)) == 1
-                s.note = if ok { "MCP configuration copied." } else { "Could not write to the clipboard." }
+            if !s.copy.is_empty() {
+                let ok = ui.WindowHost.clipboard_write(r.window_handle(ui.app.MAIN),s.copy) == 1
+                s.copy = ""
+                s.note = if !ok { "Could not write to the clipboard." }
+                    else if s.page==.Requests { "Command copied. Nothing has been submitted." }
+                    else { "MCP configuration copied." }
                 s.failed = !ok
                 r.invalidate_all()
             }

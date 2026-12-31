@@ -39,7 +39,7 @@ struct State {
     targets: Vec<str> = []
     agent: str = ""
     scanning: bool = false
-    copy: bool = false
+    copy: str = ""
     note: str = ""
     failed: bool = false
 }
@@ -271,7 +271,7 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Process, std.sys.Clock } {
             read_grants(mut s)
             if config(s).is_empty() || count != s.targets.len() {
                 report(mut s,"Enter a valid agent label or select active connections first.",true)
-            } else { s.copy = true }
+            } else { s.copy = config(s) }
         }
     }
 }

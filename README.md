@@ -19,13 +19,19 @@ Try “Connect my glasses to this agent.” For example, a successful [Mentra Li
 >
 > **Owner** — Chooses **Allow investigation** in **Requests**.
 >
-> **Agent** — The glasses responded. I verified the Bluetooth service. I can request battery and readiness checks. Photo capture and audio need new drivers and separate permission. Which actions should I be allowed to use?
+> **Agent** — Your glasses responded. I verified the Bluetooth service. What would you like to do with your Mentra Live?
 >
-> **Owner** — Approves only `battery.read` for one hour. The agent checks the grant and reads the battery.
+> **You** — I want you to see and hear what I'm doing while I repair something.
+>
+> **Agent** — Do you want live video or occasional photos? Where should the audio and images go, and when should capture stop?
 
-The same flow works for owner-selected devices. TCP and serial investigations leave the endpoint closed. Only a successful operation verifies its response. With an unknown model the agent can research public documentation and propose a driver. Select **Request build plan** to ask for development without granting device access.
+The agent translates your answer into a [device goal](docs/goals.md). BloodLink checks for reusable adapters before proposing new work. The current Mentra adapter can inspect services and query battery and readiness. Live video and microphone input require additional engineering and separate approval. Describing the task turns nothing on.
 
-On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation and `review REQUEST_ID` to check an action request. Choose a subset with `allow REQUEST_ID glasses --only battery.read`. Use `deny REQUEST_ID` to decline. The investigation and the grant end independently with `end ID` and `revoke @glasses`.
+For a supported protocol the agent can build a missing adapter, run offline fixtures and request a limited live test. You review the commands and choose the allowed actions. After each required action returns a result, BloodLink asks **“Did the result do what you wanted?”** A retry requires fresh results.
+
+If you confirm a new, eligible integration, BloodLink asks whether to contribute it. Choose **Keep private** or **Preview package** in Requests. The preview contains the public adapter, documentation, permission list and new synthetic tests. Submission requires a separate local command. See the [oscilloscope walkthrough](examples/rigol-ds1054z/README.md) for a complete example using a TCP simulator.
+
+On macOS, open **Agent setup** and **Requests**. On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation, `review REQUEST_ID` to inspect proposed actions and `allow REQUEST_ID glasses --only battery.read` to grant a subset. Use `deny REQUEST_ID` to decline. The investigation and grant end independently with `end ID` and `revoke @glasses`.
 
 ## Connect your hardware
 
@@ -126,7 +132,7 @@ The tests exercise a pseudo-terminal and local TCP sockets. [CI](.github/workflo
 
 ## macOS desktop app
 
-Keep `desktop/BloodLink.app` in its original folder alongside the runtime workspace. Use **Agent setup** to copy a client configuration. Open **Requests** to review inspections, compare evidence, request development and select actions. **Connections** lists the active grants and lets you revoke them. The app uses the CLI beside the `desktop` directory. Build the CLI first, then run the following from the same checkout.
+Keep `desktop/BloodLink.app` in its original folder alongside the runtime workspace. Use **Agent setup** to copy a client configuration. Open **Requests** to review inspections, compare evidence, request development and select actions. **Connections** lists the active grants and lets you revoke them. The app uses the CLI beside the `desktop` directory. Build the CLI first, then run the following from the same checkout. The preview uses a local ad hoc signature. It has no Apple notarization.
 
 ```sh
 cd desktop
@@ -134,6 +140,8 @@ blood check
 blood test
 mkdir -p BloodLink.app/Contents/MacOS
 blood build --opt 1 -o BloodLink.app/Contents/MacOS/BloodLink
+codesign --force --sign - BloodLink.app
+codesign --verify --strict BloodLink.app
 open BloodLink.app
 ```
 

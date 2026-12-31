@@ -27,6 +27,8 @@ struct Investigation {
     findings: Vec<Finding> = []
     declined: Vec<str> = []
     build_requested: str = ""
+    goal_data: DeviceGoal = DeviceGoal {}
+    reviewed_draft: bool = false
 }
 
 @derive(std.Json)
@@ -34,7 +36,7 @@ struct Investigation {
 struct EvidenceInput { detail: str, source: str = "" }
 
 @derive(std.Json)
-struct Observation { capability: str, evidence: str, observed_at: i64 }
+struct Observation { capability: str, evidence: str, observed_at: i64, observed_ns: i64 = 0 }
 
 @derive(std.Json)
 struct CapabilityReport {
@@ -54,6 +56,7 @@ struct CapabilityReport {
     next: str
     live_verified: bool
     authorized_targets: Vec<str>
+    goal: Option<GoalPlan> = .None
 }
 
 const STUDIES: str = ".local/investigations"
@@ -103,6 +106,21 @@ priv fn endpoint_kind(target: str) -> str {
 }
 
 fn start_study(req: Request, agent: str) -> str needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed } {
+    open_study(req,agent,"")?
+}
+
+fn switch_adapter(req: Request,agent:str) -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let bridge=req.action=="use_bridge"
+    if !valid_adapter_id(req.input) || !req.capability.is_empty() || bridge==req.expected.is_empty() {
+        return "Error: use_adapter INVESTIGATION_ID ADAPTER"
+    }
+    let .Some(s)=active_study(req.target,agent) else { return "Error: unknown or expired investigation" }
+    let target=if bridge { req.expected.clone() } else { s.subject.endpoint.clone() }
+    let proposal=Request {action:req.action.clone(),target:move target,input:req.input.clone()}
+    open_study(proposal,s.subject.agent,req.target)?
+}
+
+priv fn open_study(req: Request,agent:str,parent:str) -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if req.target.len()>256 || !req.capability.is_empty() || !req.expected.is_empty() {
         return "Error: investigate SELECTOR [ADAPTER]. Use a public adapter ID only."
     }
@@ -110,6 +128,7 @@ fn start_study(req: Request, agent: str) -> str needs { std.sys.Fs,std.sys.Clock
     if transport.is_empty() { return "Error: select a local endpoint with add_offline or discover" }
     let model = "Unidentified $transport device"
     let digest = ""
+    let draft = false
     if !req.input.is_empty() {
         let .Some(m) = access_material(req.input)? else { return "Error: unknown or unready adapter. Omit the ID for metadata only." }
         let .Some(a) = parse_adapter(m.raw) else { return "Error: invalid adapter" }
@@ -120,6 +139,7 @@ fn start_study(req: Request, agent: str) -> str needs { std.sys.Fs,std.sys.Clock
         }
         model = a.name.clone()
         digest = registry_digest(m.raw)
+        draft = m.source=="draft"
     }
     if !sdk_dir(".local",true) || !sdk_dir(STUDIES,true) || !sdk_dir(ACCESS_ROOT,true) { return "Error: investigation workspace unavailable" }
     let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: queue busy" }
@@ -138,7 +158,24 @@ fn start_study(req: Request, agent: str) -> str needs { std.sys.Fs,std.sys.Clock
         transport:move transport,manifest:move digest,agent:if agent==OWNER { "" } else { agent.clone() },created_ns:std.sys.Clock.wall().ns}
     let id = registry_digest(std.json.encode(subject))
     if std.sys.Fs.exists("$STUDIES/$id.json")? { return "Error: duplicate investigation" }
-    let s = Investigation {subject:move subject}
+    let s = Investigation {subject:move subject,reviewed_draft:draft}
+    if !parent.is_empty() {
+        let .Some(prior)=active_study(parent,agent) else { return "Error: prior investigation ended" }
+        let .Some(candidate)=study_adapter(s)? else { return "Error: adapter changed" }
+        let compatible=if req.action=="use_bridge" { bridge_candidate(prior,candidate) }
+            else { prior.subject.endpoint==s.subject.endpoint && goal_candidate(prior,candidate) }
+        if !prior.permitted || !prior.completed || prior.goal_data.required.is_empty() || !compatible {
+            return "Error: select a different adapter implementing the goal on this endpoint"
+        }
+        let .Some(old)=study_adapter(prior)? else { return "Error: original adapter changed" }
+        let prior_rows=capability_rows(old,prior.findings,[],[],prior.declined,prior.inspected)
+        for row in prior_rows {
+            if prior.goal_data.required.contains(row.id) && (row.status=="unsupported" || row.status=="restricted") {
+                return "Error: respect the limitation in the existing report. Ask the owner about revising the goal."
+            }
+        }
+        s.goal_data=DeviceGoal {intent:prior.goal_data.intent.clone(),required:prior.goal_data.required.clone(),started_ns:s.subject.created_ns}
+    }
     save_study(id,s)?
     "{\"stage\":\"pending\",\"question\":\"Allow this agent to investigate the selected device?\",\"investigation_id\":\"$id\",\"model\":${std.json.encode(s.subject.model)},\"scope\":${std.json.encode(study_scope(s.subject))},\"live_verified\":false,\"next\":\"Ask the owner to allow investigation in Requests or run ./bloodlink permit $id. Stop until permitted. Then use probe with this ID. No operational access is granted.\"}"
 }
@@ -151,7 +188,7 @@ fn note_success(key: str, capability: str, evidence: str) needs {std.sys.Fs,std.
     let .Some(lock) = std.sys.Fs.try_lock_path(file) ?? .None else { return }
     defer lock.release()
     let prior = std.json.decode<Vec<Observation>>(sdk_read(file,32768)) ?? []
-    let rows: Vec<Observation> = [Observation {capability:capability.clone(),evidence:evidence.clone(),observed_at:epoch()}]
+    let rows: Vec<Observation> = [Observation {capability:capability.clone(),evidence:evidence.clone(),observed_at:epoch(),observed_ns:std.sys.Clock.wall().ns}]
     for row in move prior {
         if rows.len()>=64 { break }
         if row.capability!=capability { rows.push(move row) }
@@ -171,27 +208,12 @@ priv fn report_summary(s: Investigation, allowed: Vec<str>, verified: Vec<str>) 
     "Metadata review complete. A live connection has not been verified."
 }
 
-priv fn owner_question(s: Investigation, rows: Vec<MapItem>) -> str {
-    if !s.permitted { return "Allow this agent to investigate this device?" }
-    if !s.completed || !s.build_requested.is_empty() { return "" }
-    let ask = Vec.new<str>()
-    let build = Vec.new<str>()
-    for row in rows {
-        if row.permission=="ungranted" || row.permission=="investigation_only" { ask.push(row.id.clone()) }
-        if row.status=="buildable" || row.status=="investigating" { build.push(row.id.clone()) }
-    }
-    let questions = Vec.new<str>()
-    if !ask.is_empty() { questions.push("Which actions, if any, should this agent be able to use (${std.text.join(ask,", ")})?") }
-    if !build.is_empty() { questions.push("Would you like a development plan for any of these ideas (${std.text.join(build,", ")})?") }
-    if rows.is_empty() { questions.push("Which model or protocol should the agent research, and what would you like it to do?") }
-    std.text.join(questions," ")
-}
-
 fn make_report(id: str, s: Investigation, a: Adapter) -> CapabilityReport needs { std.sys.Fs,std.sys.Clock }
     fails { std.sys.IoError,std.Malformed } {
     let grants = Vec.new<str>()
     let verified = Vec.new<str>()
     let observations = Vec.new<Observation>()
+    let receipts=Vec.new<GoalReceipt>()
     let aliases = Vec.new<str>()
     if s.completed {
         for target in connection_targets()? {
@@ -200,6 +222,7 @@ fn make_report(id: str, s: Investigation, a: Adapter) -> CapabilityReport needs 
             aliases.push(target.clone())
             for op in r.adapter.actions { if !grants.contains(op.id) { grants.push(op.id.clone()) } }
             let seen = std.json.decode<Vec<Observation>>(sdk_read(".local/observations/${r.profile_key}.json",32768)) ?? []
+            action_receipts(s,r,target,seen,mut receipts)
             for row in move seen {
                 if sdk_find(r.adapter,row.capability) == r.adapter.actions.len() || verified.contains(row.capability) { continue }
                 verified.push(row.capability.clone())
@@ -213,14 +236,19 @@ fn make_report(id: str, s: Investigation, a: Adapter) -> CapabilityReport needs 
     let next = if !s.permitted { "Wait for the owner's investigation decision. No access granted." }
         else if !s.completed { "Run probe with this investigation ID. Never invoke operational capabilities during inspection." }
         else if !s.build_requested.is_empty() { development_task(s.build_requested,rows,a.transport) }
-        else if !aliases.is_empty() { "Check capabilities on each authorized target. Run only the requested and granted actions. Report evidence, then stop. Do not retry writes." }
-        else if a.id.is_empty() { "Research public model and protocol sources. Record candidate actions with finding. A compatible adapter must pass offline checks and a new investigation before requesting access." }
-        else { "Explain visible facts, available actions and development ideas separately. Ask which actions the owner wants. Use request_access with this investigation ID and only selected IDs. Wait for local approval. Only a successful reply verifies an operation." }
-    let question = owner_question(s,rows)
+        else { "Explain what responded and ask what the user wants to do. Stop for their answer. Translate the outcome into specific capability IDs with goal. Ask for clarification before assuming scope or requesting access." }
+    let question=goal_question(s)
+    let goal: Option<GoalPlan> = .None
+    if s.completed && !s.goal_data.required.is_empty() {
+        let plan=plan_goal(id,s,a,rows,receipts)?
+        next=plan.next.clone()
+        question=plan.question.clone()
+        goal=.Some(move plan)
+    }
     CapabilityReport {investigation_id:id.clone(),stage,agent:s.subject.agent.clone(),model:s.subject.model.clone(),
         adapter:a.id.clone(),transport:s.subject.transport.clone(),observed_at:s.observed_at,visible:s.visible.clone(),
         summary:report_summary(s,grants,verified),question:move question,capabilities:move rows,observations:move observations,build_requested:s.build_requested.clone(),next,
-        live_verified:s.inspected || !verified.is_empty(),authorized_targets:move aliases}
+        live_verified:s.inspected || !verified.is_empty(),authorized_targets:move aliases,goal:move goal}
 }
 
 fn active_study(id: str, agent: str) -> Option<Investigation> needs {std.sys.Fs,std.sys.Clock} {
@@ -233,7 +261,7 @@ fn active_study(id: str, agent: str) -> Option<Investigation> needs {std.sys.Fs,
 fn linked_request_active(p: AccessRequest) -> bool needs {std.sys.Fs,std.sys.Clock} {
     if p.investigation.is_empty() { return p.agent.is_empty() }
     let .Some(s) = active_study(p.investigation,p.agent) else { return false }
-    s.permitted && s.completed && s.subject.agent==p.agent && s.subject.manifest==p.manifest_sha256 &&
+    s.permitted && s.completed && s.subject.agent==p.agent && p.goal==goal_binding(s) && s.subject.manifest==p.manifest_sha256 &&
         s.subject.adapter==p.adapter && s.subject.endpoint==p.endpoint
 }
 
@@ -305,16 +333,28 @@ priv fn probe_study(id: str, agent: str) -> str needs {std.sys.Fs,std.sys.Clock,
 fn investigation_call(req: Request, agent: str) -> str needs {std.sys.Fs,std.sys.Clock,BlueBus,MacBle}
     fails {std.sys.IoError,std.Malformed} {
     if req.action=="investigate" { return start_study(req,agent)? }
-    if req.action!="finding" && (!req.capability.is_empty() || !req.input.is_empty() || !req.expected.is_empty()) {
+    if req.action=="use_adapter" || req.action=="use_bridge" { return switch_adapter(req,agent)? }
+    if req.action!="finding" && req.action!="goal" && (!req.capability.is_empty() || !req.input.is_empty() || !req.expected.is_empty()) {
         return "Error: supply only the investigation ID"
     }
-    let id = req.target
+    let id=req.target.clone()
+    if connection_name(id) && (req.action=="goal" || req.action=="report") {
+        let .Some(route)=resolve_connection(id)? else { return "Error: connection unavailable" }
+        if agent!=OWNER && agent!=route.agent { return "Error: connection unavailable" }
+        if route.investigation.is_empty() { return "Error: this alias has no investigation. Start one with investigate." }
+        id=route.investigation.clone()
+    }
     if req.action=="probe" { return probe_study(id,agent)? }
     if !sdk_dir(".local",false) || !sdk_dir(ACCESS_ROOT,false) { return "Error: unknown investigation" }
     let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
     defer lock.release()
     let .Some(s) = active_study(id,agent) else { return "Error: unknown or expired investigation" }
     let .Some(a) = study_adapter(s)? else { return "Error: adapter changed. Start a fresh investigation." }
+    if req.action=="goal" {
+        let error=set_goal(mut s,req)
+        if !error.is_empty() { return move error }
+        save_study(id,s)?
+    }
     if req.action=="finding" {
         if !s.permitted || !s.completed || req.expected.len()>4096 { return "Error: complete inspection before submitting a bounded finding" }
         let .Ok(note) = try std.json.decode<EvidenceInput>(req.expected) else { return "Error: expected JSON with detail and source" }
