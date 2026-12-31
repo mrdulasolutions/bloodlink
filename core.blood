@@ -42,7 +42,7 @@ fn usb_value(key:str,info:str)->str {
     std.json.encode(field)
 }
 
-fn ble_operation(target:str,op:str)->str needs {BlueBus, MacBle,std.sys.Clock} {
+fn ble_operation(target:str,op:str)->str needs {BlueBus, MacBle,std.sys.Clock,std.sys.Fs} {
     if !ble_address(target) { return "Error: a Bluetooth address is required" }
     if op=="ble.battery" { return ble_read(target,"battery.read") }
     if op=="ble.status" { return ble_read(target,"status.read") }
@@ -94,16 +94,29 @@ fn perform_as(req:Request,agent:str)->str needs {BlueBus, MacBle,SerialPort,std.
     if capability.is_empty() { return "Error: specify a capability. See capabilities TARGET" }
     for op in a.actions {
         if op.id==capability {
-            let value=if named {bound_call(route,op,req.input)?} else {offline_call(op,req.input)}
-            if value.starts_with("Error:") {return move value}
+            let value=if named && id=="mentra-live-sample" {
+                if cmd!="invoke" || !req.input.is_empty() || !req.expected.is_empty() {
+                    return "Error: only a single invoke without input is supported for a media sample"
+                }
+                capture_sample(target,route,op)
+            } else if named {bound_call(route,op,req.input)?} else {offline_call(op,req.input)}
+            if value.starts_with("Error:") {
+                if named {return diagnostic_failure(route.profile_key,capability,value)}
+                return move value
+            }
             let expected=if op.op=="line.stream" { req.expected.clone() } else { std.json.encode(req.expected) }
             let matched=!req.expected.is_empty() && value==expected
-            if !req.expected.is_empty() && !matched { return "Error: observed output differs from expected value" }
+            if !req.expected.is_empty() && !matched {
+                let err="Error: observed output differs from expected value"
+                if named {return diagnostic_failure(route.profile_key,capability,err)}
+                return move err
+            }
             if cmd=="verify" && !named && req.expected.is_empty() { return "Error: supply an expected result to verify a virtual action" }
             let proof=if op.op=="bridge.call" {"bridge_reply"} else if stream_operation(op.op) {"transport_reply"}
                 else if op.op.starts_with("usb.") || op.op.starts_with("ble.") {"device_read"} else if matched {"fixture_passed"} else {"computed"}
             let record="{\"target\":${std.json.encode(target)},\"adapter\":${std.json.encode(id)},\"capability\":${std.json.encode(capability)},\"evidence\":${std.json.encode(proof)},\"value\":${value},\"observed_at\":${epoch()}}"
             if named {
+                record_diagnostic(route.profile_key,capability,"ok")
                 log_activity(target,id,capability,proof,epoch())
                 if !route.investigation.is_empty() { note_success(route.profile_key,capability,proof) }
             }

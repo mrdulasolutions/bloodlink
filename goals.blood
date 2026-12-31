@@ -101,6 +101,11 @@ fn goal_candidate(s: Investigation, a: Adapter) -> bool {
 priv fn goal_packages(s: Investigation, dir: str) -> Vec<Adapter> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
     let all = Vec.new<Adapter>()
     let seen = std.Set.new<str>()
+    if s.subject.adapter=="mentra-live" && s.inspected {
+        if load_adapter("mentra-live-sample")? is .Some(sample) {
+            if goal_candidate(s,sample) {all.push(move sample)}
+        }
+    }
     for a in move list_adapters()? {
         let _ = seen.insert(a.id.clone())
         if goal_candidate(s,a) || bridge_candidate(s,a) { all.push(move a) }
@@ -166,9 +171,9 @@ priv fn goal_advice(stage: str) -> str {
     if stage=="research" { return "Use only public model and protocol terms. Read primary documentation and record a finding for each missing capability. Confirm unsupported features or identify the required driver." }
     if stage=="driver" { return "Explain which native driver or bridge is missing. Verify the platform SDK, consent, data destination and stop controls. Implement and test the driver offline, or prepare a bridge.call draft for a reviewed bridge. Then use_bridge with the approved bridge selector. Never send exploratory media commands." }
     if stage=="build" { return "Check adapter_spec. Build the smallest compatible adapter covering the goal with draft, draft_test, draft_encode for streams, draft_record and draft_attest. Call use_adapter after offline checks. A new investigation and grant are required." }
-    if stage=="permission" { return "Explain the planned operations and effects. Request only the missing goal actions with request_access. Stop until the owner chooses a subset locally." }
+    if stage=="permission" { return "Explain the planned operations and effects. Request only the missing goal actions with request_access. Wait for the owner's selection in the trusted chat prompt." }
     if stage=="test" { return "Check capabilities on each listed target. Perform only the approved tests for this goal. Do not retry writes. Read report again after the results." }
-    if stage=="confirm" { return "Explain what actually responded and any limitations. Ask the owner to confirm the outcome in Requests. Replies alone cannot prove that the task worked." }
+    if stage=="confirm" { return "Explain what actually responded and any limitations. Ask the owner to confirm the outcome in chat. Replies alone cannot prove that the task worked." }
     "The owner confirmed this outcome. Continue only at the owner's request."
 }
 
@@ -199,7 +204,7 @@ fn plan_goal(id: str,s: Investigation,a: Adapter,rows: Vec<MapItem>,receipts: Ve
     plan.offer_package=true
     plan.package_state=if g.preview.is_empty() { "offered" } else { "previewed" }
     plan.question="Would you like to contribute this integration to BloodLink so other people can use it?"
-    plan.next="Offer a private preview in Requests. Explain the files, respect a decline and stop. Only the owner can submit the reviewed digest separately."
+    plan.next="Offer a private preview in chat. Explain the files, respect a decline and stop. Only the owner can submit the reviewed digest separately."
     move plan
 }
 
@@ -228,7 +233,7 @@ fn goal_binding(s: Investigation) -> str {
     registry_digest("${s.goal_data.started_ns}/${std.json.encode(s.goal_data.intent)}/${std.json.encode(s.goal_data.required)}")
 }
 
-fn action_receipts(s: Investigation, r: Route, target: str, seen: Vec<Observation>, mut receipts: Vec<GoalReceipt>) {
+fn action_receipts(s: Investigation, r: Route, target: str, seen: Vec<Observation>, mut receipts: Vec<GoalReceipt>) needs {std.sys.Fs} {
     for op in r.adapter.actions {
         if !s.goal_data.required.contains(op.id) { continue }
         let observed=0i64
@@ -237,6 +242,10 @@ fn action_receipts(s: Investigation, r: Route, target: str, seen: Vec<Observatio
                 observed=row.observed_ns
             }
         }
+        // A consumed sensor write without a successful sample needs a fresh
+        // owner decision. Never direct an agent to repeat it on this grant.
+        if r.adapter.id=="mentra-live-sample" && observed<=s.goal_data.started_ns &&
+            (std.sys.Fs.exists(".local/sample-claims/${r.profile_key}-${op.id}") ?? true) {continue}
         receipts.push(GoalReceipt {capability:op.id.clone(),target:target.clone(),grant:r.profile_key.clone(),observed_ns:observed})
     }
 }

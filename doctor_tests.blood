@@ -1,0 +1,66 @@
+namespace bloodlink
+
+test "doctor checks the current grant offline, isolates agents and drops private errors" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let raw=r#"{"schema":2,"id":"station","version":"1.0.0","name":"Private label","transport":"network","actions":[{"id":"sample.read","op":"line.request","value":"SECRET?"},{"id":"reset","op":"line.request","value":"RESET"}]}"#
+        let _=install_definition(raw,"")?
+        let req=Request {action:"investigate",target:"tcp:192.0.2.4:3001",input:"station"}
+        let id=study_id(start_study(req,"desk")?)?
+        let check=Request {action:"doctor",target:id.clone()}
+        assert device_doctor(check,"desk")?.starts_with("Error:")
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"desk")?
+        assert device_doctor(check,"desk")?.contains("\"code\":\"metadata_only\"")
+        let ask=Request {action:"request_access",target:id.clone(),input:"station",capability:"sample.read"}
+        let rid=proposal_id(request_access_as(ask,"desk")?)?
+        let _=owner_request(["allow",rid,"gauge"])?
+        let .Some(link)=resolve_connection("@gauge")? else {assert false;return}
+        let key=link.profile_key
+        check.target="@gauge"
+        check.capability="sample.read"
+        let _=diagnostic_failure(key,check.capability,"Error: no complete reply before timeout or disconnect. SECRET 192.0.2.4")
+        let detail=device_doctor(check,"desk")?
+        assert detail.contains("\"code\":\"timeout\"") && detail.contains("\"live_access\":false")
+        assert !detail.contains("SECRET") && !detail.contains("192.0.2.4") && !detail.contains("Private label") && !detail.contains(key)
+        assert !sdk_read(diagnostic_file(key,check.capability),512).contains("SECRET")
+        assert device_doctor(check,"other")?.starts_with("Error:")
+        check.input="model=Acme Meter 42"
+        let research=device_doctor(check,"desk")?
+        assert research.contains("acme meter 42 TCP") && research.contains("site:github.com") && !research.contains("SECRET")
+        check.input="model=tcp:192.0.2.4:3001"
+        assert device_doctor(check,"desk")?.starts_with("Error:")
+        check.input=""
+        check.capability="reset"
+        assert device_doctor(check,"desk")?.starts_with("Error:")
+        check.capability="sample.read"
+        record_diagnostic(key,check.capability,"ok")
+        assert device_doctor(check,"desk")?.contains("\"code\":\"reply\"")
+        let _=revoke_connection("@gauge")?
+        assert device_doctor(check,"desk")?.starts_with("Error:")
+    }
+}
+
+test "one-use failure diagnostics stop on uncertain shutdown and separate transfer failures from silence" {
+    assert diagnostic_code("Error: microphone packets continued after stop. Power off the glasses now.")=="stop_unconfirmed"
+    assert diagnostic_code("Error: identical microphone frames")=="audio_constant"
+    assert diagnostic_code("Error: no complete Bluetooth JPEG. 2 of 3 packets, 220 bytes")=="photo_partial"
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let key=registry_digest("fixture")
+        std.sys.Fs.make_dir_all(".local/sample-claims/$key-camera.capture")?
+        let msg="Error: no complete Bluetooth JPEG. 0 of 0 packets, 0 bytes, no photo status. 2170 control bytes, 0 acknowledgments. No retry."
+        record_diagnostic(key,"camera.capture",msg)
+        record_diagnostic(key,"camera.capture","Error: sample already used")
+        assert diagnostic_code("Error: no complete Bluetooth image. 0 of 0 packets, 0 bytes, transfer_failed")=="transfer_error_marker"
+        let result=diagnose(key,"camera.capture","ble",true,"")
+        assert result.code=="photo_no_packets" && result.one_use_spent && result.source=="runtime"
+        assert result.check.contains("indicator") && result.next.contains("fresh_permission")
+        assert diagnose(registry_digest("new grant"),"camera.capture","ble",true,"").code=="unobserved"
+    }
+}
+
+test "photo setup failures are distinct from consumed sensor writes" {
+    for message in ["Error: file channel open unresolved. No capture sent.","Error: Bluetooth file payload negotiation failed. No capture sent.","Error: photo transfer setup failed"] {
+        assert diagnostic_code(message)=="file_setup"
+    }
+    assert diagnostic_code("Error: photo write unconfirmed. Do not retry.")=="write_uncertain"
+}

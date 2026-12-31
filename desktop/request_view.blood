@@ -155,12 +155,13 @@ fn device_report(s: State, d: DeviceReport, mut v: ui.View<Msg>) {
 
 fn action_review(pane: RequestPane, review: AccessReview, mut v: ui.View<Msg>) {
     let req = review.request
+    let samples=req.adapter=="mentra-live-sample"
     v.col("effects",card(mut v)) { v =>
-        heading(mut v,"heading","Choose actions for one hour")
+        heading(mut v,"heading",if samples {"Choose one-time samples"} else {"Choose actions for one hour"})
         if !review.intent.is_empty() {
             v.text_box("intent","Goal · ${review.intent}",.Fill,.Hug,face(mut v,TEXT,14.0,ui.FACE_SEMIBOLD))
         }
-        caption(mut v,"safety","Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation.")
+        caption(mut v,"safety",if samples {"Each selected sensor can run once in the next hour while the task is active. Review where the files will go before allowing access."} else {"Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation."})
         mono(mut v,"adapter","${review.full_manifest.name}   ·   ${review.full_manifest.version}   ·   ${req.source}")
         if req.source != "installed" { caption(mut v,"install","Approval installs this adapter in your workspace.") }
         if review.full_manifest.transport=="serial" {
@@ -210,7 +211,7 @@ fn action_review(pane: RequestPane, review: AccessReview, mut v: ui.View<Msg>) {
         v.row("buttons",ui.Box.row(10.0)) { v =>
             caption(mut v,"tally","${pane.checked.len()} of ${review.requested_actions.len()} selected")
             button(mut v,"deny","Deny",false,.Request(.Deny))
-            if ok && !pane.checked.is_empty() { button(mut v,"allow","Allow for one hour",true,.Request(.Allow)) }
+            if ok && !pane.checked.is_empty() { button(mut v,"allow",if samples {"Allow once"} else {"Allow for one hour"},true,.Request(.Allow)) }
         }
         caption(mut v,"revoke","You can revoke access from Connections at any time.")
     }

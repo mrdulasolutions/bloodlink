@@ -177,7 +177,7 @@ priv fn open_study(req: Request,agent:str,parent:str) -> str needs {std.sys.Fs,s
         s.goal_data=DeviceGoal {intent:prior.goal_data.intent.clone(),required:prior.goal_data.required.clone(),started_ns:s.subject.created_ns}
     }
     save_study(id,s)?
-    "{\"stage\":\"pending\",\"question\":\"Allow this agent to investigate the selected device?\",\"investigation_id\":\"$id\",\"model\":${std.json.encode(s.subject.model)},\"scope\":${std.json.encode(study_scope(s.subject))},\"live_verified\":false,\"next\":\"Ask the owner to allow investigation in Requests or run ./bloodlink permit $id. Stop until permitted. Then use probe with this ID. No operational access is granted.\"}"
+    "{\"stage\":\"pending\",\"question\":\"Allow this agent to investigate the selected device?\",\"investigation_id\":\"$id\",\"model\":${std.json.encode(s.subject.model)},\"scope\":${std.json.encode(study_scope(s.subject))},\"live_verified\":false,\"next\":\"Present the inspection scope in a trusted chat prompt. Stop until permitted. Then use probe with this ID. No operational access is granted.\"}"
 }
 
 // Persist evidence only for successful operations on the exact live grant.
@@ -321,7 +321,8 @@ priv fn probe_study(id: str, agent: str) -> str needs {std.sys.Fs,std.sys.Clock,
     let .Some(a) = study_adapter(s)? else { return "Error: adapter changed. Start a fresh investigation." }
     if s.completed { return std.json.encode(make_report(id,s,a)?) }
     let error = inspect_subject(mut s)?
-    if !error.is_empty() { return move error }
+    if !error.is_empty() { return diagnostic_failure(id,"probe",error) }
+    record_diagnostic(id,"probe",if s.inspected {"ok"} else {"metadata_only"})
     let .Some(lock) = std.sys.Fs.try_lock_path("$ACCESS_ROOT/queue")? else { return "Error: request queue busy" }
     defer lock.release()
     let .Some(current) = active_study(id,agent) else { return "Error: investigation ended during inspection" }

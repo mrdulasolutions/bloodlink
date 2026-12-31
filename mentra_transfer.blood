@@ -1,0 +1,56 @@
+namespace bloodlink
+
+// Mentra Live's file service has one fixed, read-only L2CAP endpoint. The
+// controller command is a raw K900 envelope, not a nested application message.
+const MENTRA_FILE_PSM: u16 = 201
+const LEGACY_FILE_BYTES: u64 = 400
+const V2_FILE_BYTES: u64 = 800
+
+fn file_payload_offer(ready: SampleReady,little: bool) -> Option<std.bytes.Bytes> {
+    if !ready.file_v2 {return .None}
+    let body="{\"max\":$V2_FILE_BYTES}"
+    .Some(sample_command("{\"C\":\"cs_file_payload\",\"B\":${std.json.encode(body)}}",little))
+}
+
+// Keep different byte streams separate. Partial fragments on one path may
+// never complete a packet on the other. Each path assembles at most one file.
+struct PhotoPipe {
+    photo: PhotoResult
+    tail: std.bytes.Bytes
+    received: u64 = 0
+    ceiling: u64
+}
+
+fn photo_pipe(l2cap: bool,file_v2: bool) -> PhotoPipe {
+    PhotoPipe {photo:PhotoResult {bytes:std.bytes.Bytes.new()},tail:std.bytes.Bytes.new(),
+        ceiling:if l2cap && file_v2 {V2_FILE_BYTES} else {LEGACY_FILE_BYTES}}
+}
+
+// One read can contain a partial header, multiple frames, or both. Keep at
+// most one incomplete frame. Reject malformed, unrelated and reordered files.
+fn photo_feed(mut pipe: PhotoPipe,chunk: [u8],id: str) -> bool {
+    if chunk.len()>65536 || pipe.received+chunk.len()>5242880 || pipe.photo.total>0 && pipe.photo.count==pipe.photo.total {return false}
+    pipe.received+=chunk.len()
+    let pos=0u64
+    while pos<chunk.len() {
+        if pipe.tail.len()<5 {
+            let n=5-pipe.tail.len()
+            if n>chunk.len()-pos {n=chunk.len()-pos}
+            pipe.tail.push_bytes(chunk[pos..pos+n])
+            pos+=n
+            if pipe.tail.len()<5 {return true}
+        }
+        if pipe.tail.byte(0)!=35 || pipe.tail.byte(1)!=35 || pipe.tail.byte(2)!=49 {return false}
+        let size=pipe.tail.byte(3).to_u64()*256+pipe.tail.byte(4).to_u64()
+        if size==0 || size>pipe.ceiling {return false}
+        let n=32+size-pipe.tail.len()
+        if n>chunk.len()-pos {n=chunk.len()-pos}
+        pipe.tail.push_bytes(chunk[pos..pos+n])
+        pos+=n
+        if pipe.tail.len()<32+size {return true}
+        if !sample_photo_part(mut pipe.photo,pipe.tail.view_of(),id) {return false}
+        pipe.tail.clear()
+        if pipe.photo.count==pipe.photo.total {return pos==chunk.len() && photo_done(pipe.photo)}
+    }
+    true
+}

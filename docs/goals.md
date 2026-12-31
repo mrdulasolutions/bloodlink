@@ -47,7 +47,7 @@ Each returns a **new** pending investigation ID. The original goal carries over.
 
 A new goal starts its own evidence window. Changing it invalidates pending proposals. Each required action needs a successful response after that goal started, recorded against a matching active grant. Old readings, source claims and inspection-only results cannot satisfy the goal. The owner reviews the actual outcome with the agent. The report stores evidence types and times without response values.
 
-In **Requests**, choose **Yes, it worked** or **Needs another try**. On the CLI, use `./bloodlink report ID` to read `goal.token`. Choose one command below.
+In [chat mode](onboarding.md#in-chat-decisions), explain the actual results and use `request_review` with the investigation ID. The user chooses whether the outcome worked or needs another try. If anything failed, follow [Doctor](doctor.md) first. On the CLI, use `./bloodlink report ID` to read `goal.token`. Choose one command below.
 
 ```sh
 ./bloodlink goal_result ID TOKEN works
@@ -60,7 +60,7 @@ A retry clears the goal's validation and runs no operation. Ask what went wrong 
 
 When the owner confirms a newly built adapter, the agent asks whether to contribute it. Existing catalog definitions, built-ins, partially tested adapters and incomplete or unsafe drafts are ineligible. The runtime requires a reviewed draft, matching installed bytes, offline evidence and successful tests for every declared capability. Automatic packaging uses conservative checks on public fields and commands. A valid custom adapter can still require manual preparation.
 
-Choose **Keep private** or **Preview package**. The CLI equivalents are `./bloodlink package_decline ID TOKEN` and `./bloodlink package_preview ID TOKEN`. Neither command contacts GitHub.
+Use `request_review` with the investigation ID again to ask whether to show the package in chat. The user may decline. The CLI equivalents are `./bloodlink package_decline ID TOKEN` and `./bloodlink package_preview ID TOKEN`. Neither command contacts GitHub.
 
 | Proposed file | Contents |
 |---|---|

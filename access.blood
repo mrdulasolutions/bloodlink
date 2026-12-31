@@ -1,7 +1,7 @@
 namespace bloodlink
 
 // A request holds no authority. Its ID binds the endpoint, exact actions,
-// adapter bytes, draft evidence and time. Only the local CLI can consume it.
+// adapter bytes, draft evidence and time. Only an owner decision can consume it.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 struct AccessRequest {
@@ -151,12 +151,13 @@ fn request_access_as(req: Request, agent: str) -> str needs { std.sys.Fs, std.sy
         p.investigation=req.target.clone()
         p.agent=s.subject.agent.clone()
     } else if agent!=OWNER && !agent.is_empty() { return "Error: supply a completed investigation ID as target" }
+    if p.adapter=="mentra-live-sample" && p.goal.is_empty() { return "Error: state the sample goal before requesting media" }
     if requested_actions(p,m.raw).is_none() { return "Error: invalid capability selection, endpoint or serial rate" }
     if !room_for_request(now)? { return "Error: request queue is full" }
     let raw = std.json.encode(p)
     let id = registry_digest(raw)
     std.sys.Fs.write_atomic("$ACCESS_ROOT/$id.json",raw)?
-    "{\"stage\":\"pending\",\"request_id\":\"$id\",\"adapter\":\"${p.adapter}\",\"only\":\"${p.only}\",\"source\":\"${p.source}\",\"expires_in_seconds\":900,\"live_verified\":false,\"next\":\"Ask the owner to run ./bloodlink review $id locally. Wait for approval. Check connections and capabilities before invoking the approved @name.\"}"
+    "{\"stage\":\"pending\",\"request_id\":\"$id\",\"adapter\":\"${p.adapter}\",\"only\":\"${p.only}\",\"source\":\"${p.source}\",\"expires_in_seconds\":900,\"live_verified\":false,\"next\":\"Present the exact actions and effects for the owner to review in a trusted chat prompt. Stay pending without an explicit decision. Check connections and capabilities before invoking the approved @name.\"}"
 }
 
 // A bridge can vary its payload on each call. Show the exact frame only when

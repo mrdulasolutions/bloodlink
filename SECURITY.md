@@ -14,11 +14,19 @@ Use [GitHub private vulnerability reporting](https://github.com/mrdulasolutions/
 - The device workflow keeps named grants, saved profiles, research and local activity in `.local/`. Activity records the connection name, operation, adapter, evidence type and time. Full profiles from `verify` and `loop` may contain sensitive device values. Revocation prevents further authorized reads through the runtime, while saved data remains on disk. An agent may forward tool results to its provider.
 - Review public manifest fields, author identity and PR text before submission. Report which capabilities are documented, tested offline and verified on hardware separately.
 
+## In-chat decisions
+
+The project configuration enables `mcp --agent workspace --chat`. Use a host you trust to display [permission forms](docs/onboarding.md#in-chat-decisions) and relay the owner's answers. The host receives the selected endpoint and review details. Anyone controlling the stdio transport can answer forms. Omit `--chat` to keep owner decisions outside that client. Tool arguments cannot supply an approval. Cancelling or ignoring a form leaves access unchanged.
+
+## One-time media
+
+The macOS sample driver binds each permission to the selected glasses, investigation, task and action. A capture consumes its use before sending the start command. Failed delivery can still mean the shutter fired. Never replay a sensor command without a fresh decision. Follow shutdown warnings immediately. Private files under `.local/samples` survive revocation. Keep `.local/sample-claims` intact when removing files. Use [Doctor](docs/doctor.md) for offline diagnosis and never include recordings or raw control traffic in a public report.
+
 ## Agent requests
 
 A development MCP client can propose fresh drafts, append evidence to those drafts and queue requests. It cannot call `permit`, `end`, `inbox`, `build_plan`, `review`, `allow`, `deny` or `connect`. The local owner controls these actions. Keep the workspace private and give the proposing agent only the MCP interface if the owner boundary matters. A client with shell access under the same account can run owner commands.
 
-An investigation binds an endpoint, adapter digest, label and creation time. A pending investigation expires after 15 minutes. Once permitted, inspection is limited to the type described in the inbox. Reports expire after one hour. Closing an investigation cancels its pending requests. A grant remains until revoked or expired. Research findings are untrusted, may include URLs and never add executable capabilities. Report evidence stores action IDs, evidence kinds and times without response values. Keep all of `.local/` private.
+An investigation binds an endpoint, adapter digest, label and creation time. A pending investigation expires after 15 minutes. Once permitted, inspection is limited to the type described in the inbox. Reports expire after one hour. Closing an investigation cancels its pending requests. Ordinary grants remain until revoked or expired. Media grants also require the original active investigation and goal. Research findings are untrusted, may include URLs and never add executable capabilities. Report evidence stores action IDs, evidence kinds and times without response values. Keep all of `.local/` private.
 
 The request ID binds the adapter digest, private endpoint, capability list, baud, evidence and creation time. The queue holds up to 64 pending files. Requests expire after 15 minutes and expired entries are removed as new requests arrive. Source links and summaries are supplied by the agent. Test evidence establishes fixture behavior only. Check the full definition because the owner may install it while restricting a particular connection to fewer capabilities. A failed connection can leave a reviewed definition installed. Revoke active connections separately.
 

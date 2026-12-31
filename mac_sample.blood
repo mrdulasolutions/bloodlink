@@ -1,0 +1,296 @@
+namespace bloodlink
+
+// Keep the image and LC3 channels separate from control replies. Store a
+// per-notification length for LC3 only. CoreBluetooth may split photo frames.
+fn mac_media_receive(obj: u64,item: u64) needs {MacBle} {
+    if MacBle.get(obj,MacBle.sel(c"blStopping"))!=0 {
+        // Observe only the fact that a notification arrived, never its data.
+        MacBle.put(obj,MacBle.sel(c"blLate"),item,1)
+        return
+    }
+    let buf=MacBle.get(obj,MacBle.sel(c"blSample"))
+    let data=mac_get(item,c"value")
+    if data==0 || buf==0 {return}
+    let n=mac_get(data,c"length")
+    if n==0 || n>8192 {return}
+    let audio=MacBle.get(obj,MacBle.sel(c"blAudio"))!=0
+    let limit=if audio {32768u64} else {5242880u64}
+    if mac_get(buf,c"length")+n+2>limit {return}
+    if audio {
+        let size=std.bytes.Bytes.new()
+        size.push_u16_be(n.to_u16())
+        let prefix=MacBle.data(MacBle.cls(c"NSData"),MacBle.sel(c"dataWithBytes:length:"),size.view_of())
+        let _=MacBle.one(buf,MacBle.sel(c"appendData:"),prefix)
+    }
+    let _=MacBle.one(buf,MacBle.sel(c"appendData:"),data)
+}
+
+priv fn sample_raw(buf: u64) -> std.bytes.Bytes needs {MacBle} {
+    let n=mac_get(buf,c"length")
+    let raw=std.bytes.Bytes.new()
+    if n==0 || n>5242880 {return raw}
+    raw.resize(n,0)
+    MacBle.bytes(buf,MacBle.sel(c"getBytes:length:"),mut raw.slice_mut(0,n))
+    raw
+}
+
+priv fn sample_send(obj: u64,peer: u64,tx: u64,frame: [u8]) -> bool needs {MacBle} {
+    if mac_get(peer,c"state")!=2 || frame.len()>MacBle.one(peer,MacBle.sel(c"maximumWriteValueLengthForType:"),0) {return false}
+    MacBle.put(obj,MacBle.sel(c"peripheral:didWriteValueForCharacteristic:error:"),0,1)
+    let packet=MacBle.data(MacBle.cls(c"NSData"),MacBle.sel(c"dataWithBytes:length:"),frame)
+    MacBle.three(peer,MacBle.sel(c"writeValue:forCharacteristic:type:"),packet,tx,0)
+    true
+}
+
+priv fn sample_ack(obj: u64,tx: u64) -> bool needs {MacBle,std.sys.Clock} {
+    mac_ready(obj,c"peripheral:didWriteValueForCharacteristic:error:",tx,2)
+}
+
+// Determine readiness and wire byte order with a fixed status query only.
+// Never retry a command that starts a sensor.
+priv fn sample_ready(obj: u64,peer: u64,tx: u64) -> str needs {MacBle,std.sys.Clock} {
+    for little in [false,true] {
+        let buf=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+        MacBle.put(obj,MacBle.sel(c"blData"),buf,1)
+        let frame=ble_query(true,little)
+        if !sample_send(obj,peer,tx,frame.view_of()) || !sample_ack(obj,tx) {return "Error: status query failed"}
+        let until=std.sys.Clock.now()+3000000000
+        let last=0u64
+        while std.sys.Clock.now()<until {
+            mac_tick()
+            let n=mac_get(buf,c"length")
+            if n==last {continue}
+            last=n
+            let data=sample_raw(buf)
+            let result=ble_frame(data.view_of(),true)
+            if result.contains("\"ready\":true") {return if little {"le"} else {"be"}}
+            if result.contains("\"ready\":false") {return "Error: glasses not ready. Wake them before testing."}
+        }
+    }
+    "Error: no readiness reply. No capture requested."
+}
+
+priv fn sample_audio_session(obj: u64,peer: u64,tx: u64,buf: u64,little: bool,g: SampleGrant) -> str
+    needs {MacBle,std.sys.Fs,std.sys.Clock} {
+    let on=sample_command(sample_audio_request(true),little)
+    let off=sample_command(sample_audio_request(false),little)
+    if mac_get(buf,c"length")!=0 {return "Error: existing microphone traffic. No request sent."}
+    if !sample_claim(g) {return "Error: sample already used or permission changed"}
+    // Leave one run loop tick for the stop write.
+    let until=std.sys.Clock.now()+4960000000
+    if !sample_send(obj,peer,tx,on.view_of()) {return "Error: microphone command unavailable"}
+    // All exits after the enabling write go through the stop path, including
+    // revocation, write errors, packet loss, a stalled channel and disconnect.
+    let ok=sample_ack(obj,tx)
+    while ok && std.sys.Clock.now()<until && mac_get(peer,c"state")==2 && sample_valid(g) {
+        mac_tick()
+    }
+    MacBle.put(obj,MacBle.sel(c"blStopping"),tx,1)
+    let stopped=sample_send(obj,peer,tx,off.view_of()) && sample_ack(obj,tx)
+    if !stopped {return "Error: stop write unconfirmed. Disconnect and power off the glasses now."}
+    // Allow for in-flight packets, then check that notifications have ceased.
+    let settle=std.sys.Clock.now()+200000000
+    while std.sys.Clock.now()<settle {mac_tick()}
+    MacBle.put(obj,MacBle.sel(c"blLate"),0,1)
+    let end=std.sys.Clock.now()+350000000
+    while std.sys.Clock.now()<end {mac_tick()}
+    if MacBle.get(obj,MacBle.sel(c"blLate"))!=0 {
+        return "Error: microphone packets continued after stop. Power off the glasses now."
+    }
+    if !ok || !sample_valid(g) {return "Error: microphone request interrupted, stop sent"}
+    let data=sample_raw(buf)
+    let frames=sample_audio(data.view_of())
+    if frames.len()==0 {return "Error: no valid glasses LC3 frames (${data.len()} bytes received). Stop sent."}
+    let result=sample_save(g,frames.view_of(),"lc3")
+    if !result.starts_with("Error:") && !sample_varies(frames.view_of()) {
+        return "Error: identical microphone frames. Check the local sample before declaring success. $result"
+    }
+    move result
+}
+
+struct PhotoSetup {
+    transport: str = "gatt"
+    file_v2: bool = false
+}
+
+priv fn mac_photo_drain(buf: u64,mut pipe: PhotoPipe,id: str) -> bool needs {MacBle} {
+    let n=mac_get(buf,c"length")
+    if n==0 {return true}
+    if n>65536 {return false}
+    let data=sample_raw(buf)
+    let _=MacBle.one(buf,MacBle.sel(c"setLength:"),0)
+    photo_feed(mut pipe,data.view_of(),id)
+}
+
+priv fn mac_photo_finish(obj: u64,peer: u64,tx: u64,little: bool,g: SampleGrant,p: PhotoResult,via: str) -> str
+    needs {MacBle,std.sys.Fs,std.sys.Clock} {
+    let ext=photo_format(p)
+    if ext.is_empty() {return "Error: incomplete or unsupported photo packet data"}
+    let result=sample_save(g,p.bytes.view_of(),ext,via)
+    if result.starts_with("Error:") {return move result}
+    let json="{\"type\":\"transfer_complete\",\"fileName\":${std.json.encode(p.filename)},\"success\":true,\"timestamp\":${std.sys.Clock.wall().ns/1000000}}"
+    let ack=sample_command("{\"C\":${std.json.encode(json)},\"W\":1}",little)
+    if sample_send(obj,peer,tx,ack.view_of()) {let _=sample_ack(obj,tx)}
+    move result
+}
+
+priv fn sample_image_session(obj: u64,peer: u64,tx: u64,buf: u64,little: bool,g: SampleGrant,setup: PhotoSetup) -> str
+    needs {MacBle,std.sys.Fs,std.sys.Clock} {
+    let token=(std.sys.Clock.now()%900000000)+100000000
+    let id="I$token"
+    let frame=sample_command(sample_photo_request(id),little)
+    if frame.len()>MacBle.one(peer,MacBle.sel(c"maximumWriteValueLengthForType:"),0) {return "Error: insufficient Bluetooth write capacity"}
+    if mac_get(buf,c"length")!=0 || MacBle.get(obj,MacBle.sel(c"blFileFault"))!=0 {
+        return "Error: existing file traffic. No photo requested."
+    }
+    if mac_get(peer,c"state")!=2 || MacBle.get(obj,MacBle.sel(c"blFileEnd"))!=0 {
+        return "Error: photo channel closed during setup. No capture sent."
+    }
+    if !sample_claim(g) {return "Error: sample already used or permission changed"}
+    let ctrl=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+    MacBle.put(obj,MacBle.sel(c"blData"),ctrl,1)
+    MacBle.put(obj,MacBle.sel(c"blPhoto"),buf,1)
+    let control_bytes=0u64
+    let sent=Vec.new<u64>()
+    if !sample_send(obj,peer,tx,frame.view_of()) || !sample_ack(obj,tx) {return "Error: photo write unconfirmed. Do not retry."}
+    let until=std.sys.Clock.now()+30000000000
+    let file=MacBle.get(obj,MacBle.sel(c"blFileBytes"))
+    let stream=photo_pipe(true,setup.file_v2)
+    let gatt=photo_pipe(false,false)
+    while std.sys.Clock.now()<until && mac_get(peer,c"state")==2 && sample_valid(g) {
+        mac_tick()
+        if mac_get(ctrl,c"length")!=control_bytes {
+            let messages=sample_raw(ctrl)
+            control_bytes=messages.len()
+            for mid in sample_photo_acks(messages.view_of()) {
+                if sent.contains(mid) {continue}
+                if !sample_app_ack(obj,peer,tx,little,mid) {return "Error: transfer acknowledgment failed. No retry."}
+                sent.push(mid)
+            }
+        }
+        if MacBle.get(obj,MacBle.sel(c"blFileFault"))!=0 {
+            return "Error: photo packet buffer overflow. No retry."
+        }
+        if file!=0 {
+            if !mac_photo_drain(file,mut stream,id) {
+                return "Error: L2CAP photo packet rejected at ${stream.photo.count}. No retry."
+            }
+            if photo_done(stream.photo) {return mac_photo_finish(obj,peer,tx,little,g,stream.photo,"l2cap")}
+        }
+        if !mac_photo_drain(buf,mut gatt,id) {
+            return "Error: GATT photo packet rejected at ${gatt.photo.count}. No retry."
+        }
+        if photo_done(gatt.photo) {return mac_photo_finish(obj,peer,tx,little,g,gatt.photo,"gatt")}
+    }
+    let status=sample_raw(MacBle.get(obj,MacBle.sel(c"blData")))
+    let summary=sample_control_summary(status.view_of())
+    let prior=stream.received+gatt.received
+    let end=MacBle.get(obj,MacBle.sel(c"blFileEnd"))!=0
+    let p=if stream.received>0 {stream.photo} else {gatt.photo}
+    "Error: no complete Bluetooth image. ${p.count} of ${p.total} packets, $prior bytes, $control_bytes control bytes, ${sent.len()} acknowledgments. ${setup.transport}, v2=${setup.file_v2}, L2CAP bytes=${stream.received}, closed=$end, GATT bytes=${gatt.received}. $summary No retry."
+}
+
+fn mac_sample(obj: u64,peer: u64,rx: u64,tx: u64,chars: u64,g: SampleGrant) -> str
+    needs {MacBle,std.sys.Fs,std.sys.Clock} {
+    let audio=g.action=="microphone.sample"
+    if !sample_valid(g) || (!audio && g.action!="camera.capture") {return "Error: invalid media permission"}
+    let media=0u64
+    for i in 0..mac_get(chars,c"count") {
+        let item=MacBle.one(chars,MacBle.sel(c"objectAtIndex:"),i)
+        if (mac_get(item,c"properties") & 16)==0 {continue}
+        if audio && mac_uuid(item,"6e400002-b5a3-f393-e0a9-e50e24dcca9e") {media=item}
+        if !audio && mac_uuid(item,"72ff") {media=item}
+    }
+    if media==0 {return "Error: required media channel absent"}
+    let enable=MacBle.sel(c"setNotifyValue:forCharacteristic:")
+    MacBle.put(obj,MacBle.sel(c"blRX"),rx,1)
+    let _=MacBle.two(peer,enable,1,rx)
+    defer {let _=MacBle.two(peer,enable,0,rx)}
+    if !mac_ready(obj,c"peripheral:didUpdateNotificationStateForCharacteristic:error:",rx,4) ||
+        mac_get(rx,c"isNotifying")==0 {return "Error: no control notifications"}
+    let wire=sample_ready(obj,peer,tx)
+    if wire.starts_with("Error:") {return move wire}
+    let buf=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+    MacBle.put(obj,MacBle.sel(c"blSample"),buf,1)
+    MacBle.put(obj,MacBle.sel(c"blMedia"),media,1)
+    if audio {MacBle.put(obj,MacBle.sel(c"blAudio"),media,1)}
+    let _=MacBle.two(peer,enable,1,media)
+    defer {let _=MacBle.two(peer,enable,0,media)}
+    if !mac_ready(obj,c"peripheral:didUpdateNotificationStateForCharacteristic:error:",media,4) ||
+        mac_get(media,c"isNotifying")==0 {return "Error: media notifications unavailable"}
+    let setup=PhotoSetup {}
+    defer {if !audio {mac_file_close(obj)}}
+    let app=sample_ready_exchange(obj,peer,tx,wire=="le",g,mut setup)
+    if app.starts_with("Error:") {return move app}
+    if audio {return sample_audio_session(obj,peer,tx,buf,app=="le",g)}
+    sample_image_session(obj,peer,tx,buf,app=="le",g,setup)
+}
+
+priv fn sample_ready_exchange(obj: u64,peer: u64,tx: u64,little: bool,g: SampleGrant,mut setup: PhotoSetup) -> str
+    needs {MacBle,std.sys.Clock,std.sys.Fs} {
+    let id="bl-${std.sys.Clock.now()}"
+    let stamp=std.sys.Clock.wall().ns/1000000
+    let hello="{\"type\":\"phone_ready\",\"readyId\":\"$id\",\"timestamp\":$stamp}"
+    let packet=sample_command("{\"C\":${std.json.encode(hello)},\"W\":1}",little)
+    let buf=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+    MacBle.put(obj,MacBle.sel(c"blData"),buf,1)
+    if !sample_send(obj,peer,tx,packet.view_of()) || !sample_ack(obj,tx) {return "Error: readiness handshake failed"}
+    let until=std.sys.Clock.now()+9000000000
+    let prior=0u64
+    while std.sys.Clock.now()<until && mac_get(peer,c"state")==2 {
+        mac_tick()
+        let n=mac_get(buf,c"length")
+        if n==prior {continue}
+        prior=n
+        let bytes=sample_raw(buf)
+        let .Some(reply)=sample_ready_reply(bytes.view_of(),id) else {continue}
+        let le=reply.little || little
+        if reply.ack<4294967296 {
+            if !sample_app_ack(obj,peer,tx,le,reply.ack) {return "Error: readiness acknowledgment failed"}
+        }
+        if g.action=="camera.capture" {
+            if !sample_valid(g) {return "Error: photo permission changed"}
+            if file_payload_offer(reply,le) is .Some(offer) {
+                if !sample_send(obj,peer,tx,offer.view_of()) || !sample_ack(obj,tx) {
+                    return "Error: Bluetooth file payload negotiation failed. No capture sent."
+                }
+                setup.file_v2=true
+            }
+            let path=mac_file_open(obj,peer,g)
+            if path.starts_with("Error:") {return move path}
+            setup.transport=move path
+            if mac_get(peer,c"state")!=2 || !sample_valid(g) {return "Error: photo setup interrupted"}
+            let send=MacBle.sel(c"maximumWriteValueLengthForType:")
+            let with_ack=MacBle.one(peer,send,0)
+            let no_ack=MacBle.one(peer,send,1)
+            let mtu=if with_ack<no_ack {with_ack+3} else {no_ack+3}
+            if mtu>509 {mtu=509}
+            if mtu<23 {return "Error: invalid Bluetooth transfer size"}
+            let config="{\"type\":\"set_ble_mtu\",\"mtu\":$mtu,\"timestamp\":${std.sys.Clock.wall().ns/1000000}}"
+            let size=sample_command("{\"C\":${std.json.encode(config)}}",le)
+            if !sample_send(obj,peer,tx,size.view_of()) || !sample_ack(obj,tx) {return "Error: photo transfer setup failed"}
+        }
+        return if le {"le"} else {"be"}
+    }
+    let data=sample_raw(buf)
+    let shape=sample_control_summary(data.view_of())
+    "Error: controller answered but no glasses_ready reply. No capture sent ($prior bytes, $shape)."
+}
+
+// Some firmware multiplexes file and control packets. Only classify while a
+// photo is outstanding. Never route a control frame into the JPEG decoder.
+fn mac_photo_channel(item: u64,file: bool) -> bool needs {MacBle} {
+    let data=mac_get(item,c"value")
+    let n=mac_get(data,c"length")
+    if n<3 || n>8192 {return file}
+    let head=std.bytes.Bytes.new()
+    head.resize(3,0)
+    MacBle.bytes(data,MacBle.sel(c"getBytes:length:"),mut head.slice_mut(0,3))
+    sample_photo_channel(head.view_of(),file)
+}
+
+priv fn sample_app_ack(obj: u64,peer: u64,tx: u64,little: bool,mid: u64) -> bool needs {MacBle,std.sys.Clock} {
+    let msg="{\"type\":\"msg_ack\",\"mId\":$mid,\"timestamp\":${std.sys.Clock.wall().ns/1000000}}"
+    let ack=sample_command("{\"C\":${std.json.encode(msg)}}",little)
+    sample_send(obj,peer,tx,ack.view_of()) && sample_ack(obj,tx)
+}

@@ -7,7 +7,7 @@
 
 BloodLink is a local framework written in Blood. Tell a connected agent “add my weather station to this chat.” The agent identifies the model, looks up the protocol, checks available adapters and can build and test a missing one. You choose the device and approve the operations. The agent can then use those operations through stdio MCP or the CLI.
 
-Configure a trusted MCP client with its own label in **Agent setup** on macOS, or start it with `./bloodlink mcp --agent workspace`. The [project configuration](.mcp.json) uses this label. Give each client a distinct label. See [the onboarding guide](docs/onboarding.md) for the protocol.
+The [project configuration](.mcp.json) starts `./bloodlink mcp --agent workspace --chat`. Give each trusted client a distinct label. With a host that supports [MCP permission forms](docs/onboarding.md#in-chat-decisions), you can inspect, choose actions, check results and disconnect inside the conversation. The desktop app is optional. This configuration lets the host relay owner decisions. For clients you don't trust with permission prompts, omit `--chat` and review requests separately.
 
 [Connect hardware](#connect-your-hardware) · [Connect an agent](#connect-an-agent) · [Try the simulator](#try-the-simulator) · [Build](#build-from-source) · [Command reference](docs/commands.md)
 
@@ -17,7 +17,7 @@ Try “Connect my glasses to this agent.” For example, a successful [Mentra Li
 
 > **Agent** — I found a Mentra Live nearby. May I check its Bluetooth services? This won’t read battery or status, or access the camera or microphone.
 >
-> **Owner** — Chooses **Allow investigation** in **Requests**.
+> **You** — Allow this inspection.
 >
 > **Agent** — Your glasses responded. I verified the Bluetooth service. What would you like to do with your Mentra Live?
 >
@@ -25,13 +25,17 @@ Try “Connect my glasses to this agent.” For example, a successful [Mentra Li
 >
 > **Agent** — Do you want live video or occasional photos? Where should the audio and images go, and when should capture stop?
 
-The agent translates your answer into a [device goal](docs/goals.md). BloodLink checks for reusable adapters before proposing new work. The current Mentra adapter can inspect services and query battery and readiness. Live video and microphone input require additional engineering and separate approval. Describing the task turns nothing on.
+The agent translates your answer into a [device goal](docs/goals.md). BloodLink checks for reusable adapters before proposing new work. The current Mentra adapter can inspect services and query battery and readiness. The [experimental Mac driver](docs/mentra.md#local-mac-sample-driver) has delivered a single JPEG and recorded a bounded microphone sample on physical glasses. Live streams still need development and separate permission. Describing the task turns nothing on.
 
 For a supported protocol the agent can build a missing adapter, run offline fixtures and request a limited live test. You review the commands and choose the allowed actions. After each required action returns a result, BloodLink asks **“Did the result do what you wanted?”** A retry requires fresh results.
 
-If you confirm a new, eligible integration, BloodLink asks whether to contribute it. Choose **Keep private** or **Preview package** in Requests. The preview contains the public adapter, documentation, permission list and new synthetic tests. Submission requires a separate local command. See the [oscilloscope walkthrough](examples/rigol-ds1054z/README.md) for a complete example using a TCP simulator.
+If you confirm a new, eligible integration, BloodLink asks whether to contribute it. Decline or request a private preview in the conversation. The preview contains the public adapter, documentation, permission list and new synthetic tests. Submission requires a separate local command. See the [oscilloscope walkthrough](examples/rigol-ds1054z/README.md) for a complete example using a TCP simulator.
 
-On macOS, open **Agent setup** and **Requests**. On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation, `review REQUEST_ID` to inspect proposed actions and `allow REQUEST_ID glasses --only battery.read` to grant a subset. Use `deny REQUEST_ID` to decline. The investigation and grant end independently with `end ID` and `revoke @glasses`.
+If your client lacks forms, the optional macOS **Requests** panel and local owner commands remain available. On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation, `review REQUEST_ID` to inspect proposed actions and `allow REQUEST_ID glasses --only battery.read` to grant a subset. Use `deny REQUEST_ID` to decline. The investigation and grant end independently with `end ID` and `revoke @glasses`.
+
+## When a device fails
+
+Ask “Diagnose that failure before trying again.” [BloodLink Doctor](docs/doctor.md) reads the latest local result for the approved operation and tells the agent what to check next. The agent can research vendor documentation and source code, reproduce the problem offline and propose a bounded test. Diagnosis alone never opens hardware or retries a command.
 
 ## Connect your hardware
 

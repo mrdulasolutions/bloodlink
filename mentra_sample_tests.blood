@@ -1,0 +1,205 @@
+namespace bloodlink
+
+test "media commands request only a single local Bluetooth photo or switch the glasses mic" {
+    let cmd=sample_photo_request("I100000001")
+    let body=std.json.Cursor.new(cmd).field("C")?.as_str()?
+    let q=std.json.Cursor.new(body)
+    assert q.field("type")?.as_str()?=="take_photo"
+    assert q.field("bleImgId")?.as_str()?=="I100000001"
+    assert q.field("transferMethod")?.as_str()?=="ble"
+    assert !q.field("save")?.as_bool()? && q.field("sound")?.as_bool()?
+    assert !body.contains("http") && !body.contains("webhook") && !body.contains("led")
+    for state in [true,false] {
+        let msg=sample_audio_request(state)
+        let c=std.json.Cursor.new(msg)
+        assert c.field("C")?.as_str()?=="enable_custom_audio_tx"
+        let control=c.field("B")?.as_str()?
+        assert std.json.Cursor.new(control).field("enable")?.as_bool()?==state
+        for little in [false,true] {
+            let frame=sample_command(msg,little)
+            assert frame.len()==msg.len()+7 && frame.byte(2)==48
+            let pos=if little {3u64} else {4u64}
+            assert frame.byte(pos).to_u64()==msg.len() && frame.byte(frame.len()-1)==36
+        }
+    }
+    assert parse_adapter(SAMPLE_MANIFEST.replace("camera.capture","battery.read")).is_none()
+    assert parse_adapter(SAMPLE_MANIFEST.replace("ble.audio_once","ble.photo_once")).is_none()
+}
+
+priv fn corrupt_sample(mut part: [u8]) {part[0]=0}
+
+priv fn picture_packet(second: bool) -> std.bytes.Bytes {
+    let buf=std.bytes.Bytes.new()
+    buf.push_str("##1")
+    buf.push_u16_be(2)
+    buf.push_u16_be(if second {1} else {0})
+    buf.push_u32_be(4)
+    buf.push_str("I100000001.jpg")
+    buf.push_u16_be(0)
+    buf.push_u16_be(2)
+    buf.push_byte(255)
+    buf.push_byte(if second {217} else {216})
+    buf.push_byte(if second {216} else {215})
+    buf.push_byte(36)
+    buf.push_byte(36)
+    buf
+}
+
+test "sample rejects an unrelated photo, lost packets and corrupt image data" {
+    let p=PhotoResult {bytes:std.bytes.Bytes.new()}
+    let first=picture_packet(false)
+    let second=picture_packet(true)
+    let id="I100000001"
+    assert !sample_photo_part(mut p,first.view_of(),"I999999999")
+    assert !sample_photo_part(mut p,second.view_of(),id)
+    assert !sample_photo_part(mut p,first.view_of()[0..31],id)
+    assert sample_photo_part(mut p,first.view_of(),id)
+    assert !photo_done(p) && !sample_photo_part(mut p,first.view_of(),id)
+    corrupt_sample(mut second.slice_mut(31,32))
+    assert !sample_photo_part(mut p,second.view_of(),id)
+    let last=picture_packet(true)
+    assert sample_photo_part(mut p,last.view_of(),id)
+    assert photo_done(p)
+}
+
+test "glasses LC3 input is sequenced and limited to five seconds" {
+    let raw=std.bytes.Bytes.new()
+    for i in 0..501u64 {
+        raw.push_u16_be(42)
+        raw.push_byte(241)
+        raw.push_byte((i%256).to_u8())
+        for j in 0..40u64 {raw.push_byte(j.to_u8())}
+    }
+    assert sample_audio(raw.view_of()).len()==20000
+    assert sample_audio(raw.view_of()[0..41]).len()==0
+    corrupt_sample(mut raw.slice_mut(47,48))
+    assert sample_audio(raw.view_of()).len()==40
+    corrupt_sample(mut raw.slice_mut(2,3))
+    assert sample_audio(raw.view_of()).len()==0
+}
+
+test "sample access requires owner review, a matching goal and one unused grant" {
+    if !(std.os.target() is .MacOs) {return}
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let addr="ble:00000000-1212-3434-5656-000000000000"
+        let adapter="mentra-live-sample"
+        assert connect_device(["connect","glass",adapter.clone(),addr.clone()])?.starts_with("Error:")
+        let id=study_id(start_study(Request {action:"investigate",target:addr.clone(),input:adapter.clone()},"tester")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"tester")?
+        let ask=Request {action:"request_access",target:id.clone(),input:adapter.clone(),capability:"camera.capture,microphone.sample"}
+        assert request_access_as(ask,"tester")?.starts_with("Error:")
+        let goal=Request {action:"goal",target:id.clone(),input:"One image and one audio sample",capability:ask.capability.clone()}
+        let _=investigation_call(goal,"tester")?
+        let rid=proposal_id(request_access_as(ask,"tester")?)?
+        assert owner_request(["review",rid.clone()])?.contains("five seconds")
+        let _=owner_request(["allow",rid,"glass","--only","camera.capture"])?
+        let .Some(r)=resolve_connection("@glass")? else {assert false;return}
+        let .Some(s)=active_study(id,"tester") else {assert false;return}
+        let g=SampleGrant {target:"@glass",key:r.profile_key.clone(),action:"microphone.sample",goal:goal_binding(s),dir:".local/claim"}
+        assert !sample_valid(g)
+        g.action="camera.capture"
+        assert sample_valid(g)
+        assert sample_claim(g) && !sample_claim(g)
+        std.sys.Fs.remove_tree(g.dir)?
+        assert !sample_claim(g)
+        let plan=test_goal(investigation_call(Request {action:"report",target:id.clone()},"tester")?)?
+        assert plan.steps[0].state=="permission" && plan.steps[0].target.is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        goal.input="A different purpose."
+        let _=investigation_call(goal,"tester")?
+        assert !sample_valid(g) && resolve_connection("@glass")?.is_none()
+    }
+}
+
+test "sensor readiness requires an application reply, not a controller heartbeat" {
+    let heartbeat=sample_command(r#"{"C":"sr_hrt","B":{"ready":1}}"#,false)
+    assert sample_ready_reply(heartbeat.view_of(),"check").is_none()
+    let msg=r#"{"type":"glasses_ready","readyId":"check","mId":17,"wire_caps":{"k900_le":true}}"#
+    let nested="{\"C\":${std.json.encode(msg)}}"
+    for body in [msg,nested] {
+        for le in [false,true] {
+            let wire=sample_command(body,le)
+            assert sample_ready_reply(wire.view_of(),"stale").is_none()
+            assert sample_ready_reply(wire.view_of()[0..wire.len()-1],"check").is_none()
+            let .Some(ready)=sample_ready_reply(wire.view_of(),"check") else {assert false;return}
+            assert ready.little && ready.ack==17
+        }
+    }
+}
+
+test "a repeating microphone frame cannot verify audible input" {
+    let raw=std.bytes.Bytes.new()
+    raw.resize(20000,10)
+    assert !sample_varies(raw.view_of())
+    corrupt_sample(mut raw.slice_mut(41,42))
+    assert sample_varies(raw.view_of())
+}
+
+test "glasses readiness accepts complete, matching, ordered compact fragments" {
+    let a=r#"{"t":"ck","id":"session","c":0,"n":2,"d":"{\"type\":\"glasses_"}"#
+    let b=r#"{"t":"ck","id":"session","c":1,"n":2,"d":"ready\",\"readyId\":\"current\"}"}"#
+    for framed in [true,false] {
+        for last in [b.clone(),b.replace("session","other")] {
+            let buf=std.bytes.Bytes.new()
+            for piece in [a.clone(),last.clone()] {
+                if framed {
+                    let part=sample_command(piece,true)
+                    for i in 0..part.len() {buf.push_byte(part.byte(i))}
+                } else {buf.push_str(piece)}
+            }
+            assert sample_ready_reply(buf.view_of(),"old").is_none()
+            assert sample_ready_reply(buf.view_of(),"current").is_none()==(last!=b)
+        }
+    }
+}
+
+test "photo frames are classified by header on either channel and status is acknowledged once" {
+    let picture=picture_packet(false)
+    let msg=sample_command(r#"{"type":"file_announce","mId":93}"#,false)
+    for file in [true,false] {
+        assert sample_photo_channel(picture.view_of(),file)
+        assert !sample_photo_channel(msg.view_of(),file)
+    }
+    let ack=sample_command(r#"{"type":"msg_ack","mId":12}"#,true)
+    let both=std.bytes.Bytes.new()
+    both.push_bytes(msg.view_of())
+    both.push_bytes(ack.view_of())
+    both.push_bytes(msg.view_of())
+    let ids=sample_photo_acks(both.view_of())
+    assert ids.len()==1 && ids[0]==93
+}
+
+test "AVIF transfer needs a valid brand and complete boxes and control metadata skips binary framing" {
+    let buf=std.bytes.Bytes.new()
+    buf.push_u32_be(16)
+    buf.push_str("ftypavif")
+    buf.push_u32_be(0)
+    for name in ["meta","mdat"] {
+        buf.push_u32_be(12)
+        buf.push_str(name)
+        buf.push_u32_be(1)
+    }
+    assert sample_avif(buf.view_of())
+    assert !sample_avif(buf.view_of()[0..39])
+    corrupt_sample(mut buf.slice_mut(8,9))
+    assert !sample_avif(buf.view_of())
+    let padding=""
+    for i in 0..105u64 {padding.push("a")}
+    let frame=sample_command("{\"type\":\"transfer_failed\",\"note\":\"$padding\"}",false)
+    assert frame.byte(4)>127
+    let summary=sample_control_summary(frame.view_of())
+    assert summary.contains("transfer_failed") && !summary.contains(padding)
+}
+
+test "the built-in sample definition is excluded from catalog distribution and SDK validation" {
+    provide {std.sys.MemFs} {
+        assert parse_adapter(SAMPLE_MANIFEST).is_some()
+        std.sys.Fs.make_dir_all("catalog")?
+        let path="catalog/mentra-live-sample.json"
+        std.sys.write_text(path,SAMPLE_MANIFEST)?
+        assert rebuild_index("catalog")?.starts_with("Error:")
+        assert install_definition(SAMPLE_MANIFEST,"")?.starts_with("Error:")
+        assert sdk(["check",path]).starts_with("Error:")
+    }
+}

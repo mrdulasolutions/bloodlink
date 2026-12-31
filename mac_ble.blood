@@ -16,6 +16,11 @@ extern service MacBle {
     fn one(obj: u64, sel: u64, value: u64) -> u64 = "objc_msgSend"
     fn two(obj: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
     fn three(obj: u64, sel: u64, a: u64, b: u64, c: u64) = "objc_msgSend"
+    fn open_psm(obj: u64, sel: u64, psm: u16) = "objc_msgSend"
+    fn psm(obj: u64, sel: u64) -> u16 = "objc_msgSend"
+    fn stream_read(obj: u64, sel: u64, mut data: [u8]) -> i64 = "objc_msgSend"
+    fn append_data(obj: u64, sel: u64, data: [u8]) = "objc_msgSend"
+    fn action(obj: u64, sel: u64) = "objc_msgSend"
     fn date(cls: u64, sel: u64, seconds: f64) -> u64 = "objc_msgSend"
     fn string(cls: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
     fn data(cls: u64, sel: u64, bytes: [u8]) -> u64 = "objc_msgSend"
@@ -23,6 +28,7 @@ extern service MacBle {
     @c_symbol("bl_cb_state") fn on_state() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
     @c_symbol("bl_cb_found") fn on_found() -> std.ffi.CFn<fn(u64,u64,u64,u64,u64,u64) -> ()>
     @c_symbol("bl_cb_services") fn on_services() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>
+    @c_symbol("bl_cb_stream") fn on_stream() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>
     @c_symbol("bl_cb_event") fn on_event() -> std.ffi.CFn<fn(u64,u64,u64,u64,u64) -> ()>
 }
 
@@ -90,9 +96,19 @@ pub fn cb_services(obj: u64, cmd: u64, peer: u64, error: u64) {
 pub fn cb_event(obj: u64, cmd: u64, peer: u64, item: u64, error: u64) {
     if std.os.target() is .MacOs {
         provide { MacBle } {
+            if cmd==MacBle.sel(c"peripheral:didOpenL2CAPChannel:error:") {
+                mac_file_reply(obj,peer,item,error)
+                return
+            }
             if error != 0 { MacBle.put(obj,MacBle.sel(c"blError"),error,1); return }
             if cmd == MacBle.sel(c"peripheral:didUpdateValueForCharacteristic:error:") {
-                if item != MacBle.get(obj,MacBle.sel(c"blRX")) { return }
+                let file=item!=0 && item==MacBle.get(obj,MacBle.sel(c"blMedia"))
+                if !file && item!=MacBle.get(obj,MacBle.sel(c"blRX")) {return}
+                let photo=MacBle.get(obj,MacBle.sel(c"blPhoto"))!=0
+                if (photo && mac_photo_channel(item,file)) || (!photo && file) {
+                    mac_media_receive(obj,item)
+                    return
+                }
                 let buf = MacBle.get(obj,MacBle.sel(c"blData"))
                 let data = mac_get(item,c"value")
                 if data != 0 && mac_get(buf,c"length") + mac_get(data,c"length") <= 65536 {
@@ -115,6 +131,8 @@ priv fn mac_delegate() -> u64 needs { MacBle } {
        MacBle.add(cls,MacBle.sel(c"peripheral:didDiscoverCharacteristicsForService:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
        MacBle.add(cls,MacBle.sel(c"peripheral:didUpdateNotificationStateForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
        MacBle.add(cls,MacBle.sel(c"peripheral:didUpdateValueForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"peripheral:didOpenL2CAPChannel:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 ||
+       MacBle.add(cls,MacBle.sel(c"stream:handleEvent:"),MacBle.on_stream().raw(),c"v@:@Q") == 0 ||
        MacBle.add(cls,MacBle.sel(c"peripheral:didWriteValueForCharacteristic:error:"),MacBle.on_event().raw(),c"v@:@@@") == 0 {
         MacBle.dispose(cls)
         return 0
@@ -133,15 +151,20 @@ priv fn mac_ready(obj: u64, key: std.ffi.CStr, expected: u64, seconds: u64) -> b
     false
 }
 
-fn mac_peers(supported_only: bool) -> Vec<BlePeer> needs { MacBle, std.sys.Clock } {
+fn mac_peers(supported_only: bool) -> Vec<BlePeer> needs { MacBle, std.sys.Clock, std.sys.Fs } {
     let peers = Vec.new<BlePeer>()
     let _ = mac_search(mut peers,supported_only,"","")
     peers
 }
 
-// Only the named telemetry adapter may be contacted. Discovery never connects.
+// Discovery never connects. The telemetry path carries no media approval.
 fn mac_search(mut peers: Vec<BlePeer>, supported_only: bool, address: str, action: str) -> str
-    needs { MacBle, std.sys.Clock } {
+    needs { MacBle, std.sys.Clock, std.sys.Fs } {
+    mac_find(mut peers,supported_only,address,action,.None)
+}
+
+fn mac_find(mut peers: Vec<BlePeer>, supported_only: bool, address: str, action: str, sample: Option<SampleGrant>) -> str
+    needs { MacBle, std.sys.Clock, std.sys.Fs } {
     if !(std.os.target() is .MacOs) { return "Error: CoreBluetooth requires macOS" }
     let pool = mac_get(MacBle.cls(c"NSAutoreleasePool"),c"new")
     defer { let _ = mac_get(pool,c"drain") }
@@ -175,7 +198,7 @@ fn mac_search(mut peers: Vec<BlePeer>, supported_only: bool, address: str, actio
         let name = if advertised.is_empty() { mac_text(mac_get(peer,c"name")) } else { advertised.clone() }
         if supported_only && !ble_supported(name,selector) { continue }
         if !address.is_empty() && std.text.ascii_upper_str(selector) == std.text.ascii_upper_str(address) && ble_supported(name,selector) {
-            return mac_connected(manager,obj,peer,action)
+            return mac_connected(manager,obj,peer,action,sample)
         }
         peers.push(BlePeer {name:move name,address:move selector})
     }
@@ -183,7 +206,7 @@ fn mac_search(mut peers: Vec<BlePeer>, supported_only: bool, address: str, actio
     std.json.encode(peers)
 }
 
-priv fn mac_connected(manager: u64, obj: u64, peer: u64, action: str) -> str needs { MacBle, std.sys.Clock } {
+priv fn mac_connected(manager: u64, obj: u64, peer: u64, action: str, sample: Option<SampleGrant>) -> str needs { MacBle, std.sys.Clock, std.sys.Fs } {
     let owned = mac_get(peer,c"state") != 2
     if owned { let _ = MacBle.two(manager,MacBle.sel(c"connectPeripheral:options:"),peer,0) }
     defer {
@@ -212,6 +235,10 @@ priv fn mac_connected(manager: u64, obj: u64, peer: u64, action: str) -> str nee
             if mac_uuid(ch,"71ff") && (flags & 8) != 0 { tx = ch }
         }
         if rx == 0 || tx == 0 { continue }
+        if sample is .Some(g) {
+            if !owned {return "Error: disconnect other clients before sampling"}
+            return mac_sample(obj,peer,rx,tx,chars,g)
+        }
         if action == "inspect" {
             return r#"{"model":"Mentra Live","transport":"ble","service":"4860","notify":"70ff","write":"71ff"}"#
         }

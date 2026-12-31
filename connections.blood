@@ -11,6 +11,7 @@ struct Connection {
     endpoint: str
     baud: u64
     issued_ns: i64 = 0
+    sample_goal: str = ""
     only: Vec<str>
     expires: i64
     agent: str = ""
@@ -81,6 +82,9 @@ fn connect_pinned(args: Vec<str>, pin: str, agent: str, investigation: str) -> s
     if !pin.is_empty() && registry_digest(raw) != pin { return "Error: reviewed adapter changed" }
     let .Some(a) = parse_adapter(raw) else { return "Error: install and review the adapter first" }
     if a.id != args[2] { return "Error: adapter ID mismatch" }
+    if a.id=="mentra-live-sample" && (investigation.is_empty() || pin.is_empty() || !restricted) {
+        return "Error: samples require a separate owner-approved investigation grant"
+    }
     let endpoint = args[3]
     let only = Vec.new<str>()
     if restricted {
@@ -98,6 +102,11 @@ fn connect_pinned(args: Vec<str>, pin: str, agent: str, investigation: str) -> s
     let c = Connection { target: target.clone(), adapter: a.id.clone(), digest: registry_digest(raw),
         endpoint: endpoint.clone(), baud, only: move only, expires: epoch()+3600,
         issued_ns:std.sys.Clock.wall().ns, agent:agent.clone(), investigation:investigation.clone() }
+    if a.id=="mentra-live-sample" {
+        let .Some(study)=active_study(investigation,agent) else {return "Error: missing media investigation"}
+        c.sample_goal=goal_binding(study)
+        if c.sample_goal.is_empty() {return "Error: missing media goal"}
+    }
     std.sys.Fs.write_atomic(path,std.json.encode(c))?
     std.json.encode(c)
 }
@@ -107,6 +116,10 @@ fn resolve_connection(target: str) -> Option<Route> needs { std.sys.Fs, std.sys.
     let raw = sdk_read(".local/connections/$target.json",8192)
     let .Ok(c) = try std.json.decode<Connection>(raw) else { return .None }
     if c.target != target || c.expires <= epoch() { return .None }
+    if c.adapter=="mentra-live-sample" {
+        let .Some(study)=active_study(c.investigation,c.agent) else {return .None}
+        if c.sample_goal.is_empty() || c.sample_goal!=goal_binding(study) {return .None}
+    }
     let manifest = registered_bytes(c.adapter)?
     if registry_digest(manifest) != c.digest { return .None }
     let .Some(a) = parse_adapter(manifest) else { return .None }

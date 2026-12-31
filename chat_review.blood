@@ -1,0 +1,147 @@
+namespace bloodlink
+
+// Only the trusted stdio host answers a form. Neither the action name nor
+// tool arguments contain an approval, alias, outcome or permission token.
+struct ChatReview {
+    kind: str
+    id: str
+    message: str
+    keys: Vec<str>
+    titles: Vec<str>
+    token: str = ""
+}
+
+fn chat_review(id: str,agent: str) -> Option<ChatReview>
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    if !valid_adapter_id(agent) {return .None}
+    if connection_name(id) {
+        let .Some(r)=resolve_connection(id)? else {return .None}
+        if r.agent!=agent {return .None}
+        return .Some(ChatReview {kind:"revoke",id:id.clone(),token:r.profile_key.clone(),
+            message:"End $agent's access to $id (${r.adapter.id}) at ${std.json.encode(r.endpoint)}?",
+            keys:["revoke"],titles:["Revoke this connection"]})
+    }
+    if !usb_hex(id,64) {return .None}
+    if pending(id) is .Some(p) {
+        if p.agent!=agent || p.investigation.is_empty() {return .None}
+        let review=owner_request(["review",id.clone()])?
+        if review.starts_with("Error:") {return .None}
+        let doc=std.json.Cursor.new(review)
+        let intent=doc.field("intent")?.as_str()?
+        let rows=doc.field("action_details")?.decode<Vec<MapItem>>()?
+        let wires=doc.field("stream_requests")?.decode<Vec<WirePreview>>()?
+        let alias="device-${id[0..12]}"
+        let rate=if p.endpoint.starts_with("serial:") {if p.baud.is_empty() {" at 9600 baud"} else {" at ${p.baud} baud"}} else {""}
+        let install=if p.source=="installed" {""} else {" This installs the reviewed ${p.source} definition locally."}
+        let message="Allow $agent to use ${p.adapter} at ${std.json.encode(p.endpoint)}$rate as @$alias for up to one hour?$install Select only the actions you want. Unselected actions stay unavailable on this connection."
+        if p.adapter=="mentra-live-sample" {message.push(" Each selected sensor can run once. Samples stay local unless separately shared.")}
+        if !intent.is_empty() {message.push("\nProposed task (untrusted text)  ${std.json.encode(intent)}")}
+        let keys=Vec.new<str>()
+        let titles=Vec.new<str>()
+        for row in rows {
+            if row.detail.is_empty() {return .None}
+            let title="${row.id} — ${row.detail}"
+            for w in wires {
+                if w.capability==row.id && w.mode=="fixed" {title.push(" Request bytes in hex  ${w.request_hex}")}
+            }
+            keys.push(row.id.clone())
+            titles.push(move title)
+        }
+        if keys.is_empty() || keys.len()>64 {return .None}
+        return .Some(ChatReview {kind:"access",id:id.clone(),message:move message,keys:move keys,titles:move titles,token:move alias})
+    }
+    let .Some(s)=active_study(id,agent) else {return .None}
+    let .Some(a)=study_adapter(s)? else {return .None}
+    let t=s.subject
+    let device="${std.json.encode(t.model)} at ${std.json.encode(t.endpoint)} (${t.transport}, ${t.adapter})"
+    if !s.permitted {
+        return .Some(ChatReview {kind:"permit",id:id.clone(),
+            message:"Allow $agent to investigate $device? ${study_scope(t)} This inspection expires within one hour. Operational access requires another decision.",
+            keys:["permit"],titles:["Allow this inspection"]})
+    }
+    let .Some(goal)=make_report(id,s,a)?.goal else {return .None}
+    if goal.stage=="confirm" {
+        return .Some(ChatReview {kind:"confirm",id:id.clone(),token:goal.token.clone(),
+            message:"Did $agent accomplish the following task on $device?\n${std.json.encode(goal.intent)}\nActions with replies  ${std.text.join(goal.required,", ")}. A reply alone cannot verify the outcome. Choosing retry grants no additional access.",
+            keys:["works","retry"],titles:["Yes, this worked","No, require fresh results"]})
+    }
+    if goal.offer_package {
+        return .Some(ChatReview {kind:"preview",id:id.clone(),token:goal.token.clone(),
+            message:"Preview the ${a.id} contribution files in this chat with $agent? They may contain private text. Review them before deciding whether to submit. Nothing will be published.",
+            keys:["preview"],titles:["Show me the package preview"]})
+    }
+    .None
+}
+
+fn review_form(r: ChatReview,nonce: str) -> str {
+    let fields=Vec.new<str>()
+    for i in 0..r.titles.len() {
+        fields.push("\"a$i\":{\"type\":\"boolean\",\"title\":${std.json.encode(r.titles[i])},\"default\":false}")
+    }
+    let properties=std.text.join(fields,",")
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(nonce)},\"method\":\"elicitation/create\",\"params\":{\"message\":${std.json.encode(r.message)},\"requestedSchema\":{\"type\":\"object\",\"properties\":{$properties}}}}\n"
+}
+
+// Empty selections, cancellations, unknown fields, repeated keys, method
+// envelopes and non-boolean answers must never grant a capability.
+priv fn chat_members(doc: std.json.Cursor,allowed: Vec<str>) -> bool fails {std.json.Bad} {
+    let obj=doc
+    let seen=Vec.new<str>()
+    while obj.next_field()? is .Some(f) {
+        let key=std.text.from_utf8_slice(f.key_raw) ?? ""
+        if !allowed.contains(key) || seen.contains(key) {return false}
+        seen.push(move key)
+    }
+    true
+}
+
+fn chat_selection(r: ChatReview,line: [u8],nonce: str) -> str fails {std.json.Bad} {
+    let it=std.json.Cursor.new(line)
+    let .Some(doc)=it.next_doc()? else {return ""}
+    if it.next_doc()?.is_some() || !chat_members(doc,["jsonrpc","id","result"])? ||
+        doc.field("jsonrpc")?.as_str()?!="2.0" || doc.field("id")?.as_str()?!=nonce {return ""}
+    let result=doc.field("result")?
+    if !chat_members(result,["action","content","_meta"])? {return ""}
+    let action=result.field("action")?.as_str()?
+    if action=="decline" && result.get_field("content")?.is_none() {return "!decline"}
+    if action!="accept" {return ""}
+    let data=result.field("content")?
+    let names=Vec.new<str>()
+    let chosen=Vec.new<str>()
+    for i in 0..r.keys.len() {
+        let name="a$i"
+        if data.get_field(name)? is .Some(value) && value.as_bool()? {chosen.push(r.keys[i].clone())}
+        names.push(move name)
+    }
+    if !chat_members(data,names)? || (r.kind!="access" && chosen.len()!=1) {return ""}
+    std.text.join(chosen,",")
+}
+
+fn answer_review(r: ChatReview,agent: str,choice: str) -> str
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    if choice.is_empty() {return "Error: review cancelled or invalid. No decision recorded."}
+    // Re-read the pinned subject, expiry, evidence and available choices.
+    let .Some(current)=chat_review(r.id,agent)? else {return "Error: review no longer available"}
+    if current.kind!=r.kind || current.token!=r.token || current.message!=r.message ||
+        std.json.encode(current.keys)!=std.json.encode(r.keys) || std.json.encode(current.titles)!=std.json.encode(r.titles) {
+        return "Error: review changed. Request a fresh decision."
+    }
+    let decline=choice=="!decline"
+    if !decline && r.kind!="access" && !r.keys.contains(choice) {return "Error: invalid review choice"}
+    if r.kind=="permit" {return owner_study([if decline {"end"} else {"permit"},r.id.clone()])?}
+    if r.kind=="access" {
+        if decline {return owner_request(["deny",r.id.clone()])?}
+        return owner_request(["allow",r.id.clone(),r.token.clone(),"--only",choice.clone()])?
+    }
+    if r.kind=="preview" {
+        let files=Vec.new<PackageFile>()
+        return decide_goal([if decline {"package_decline"} else {"package_preview"},r.id.clone(),r.token.clone()],mut files)?
+    }
+    if decline {return "Error: declined. No changes made."}
+    if r.kind=="revoke" && choice=="revoke" {return revoke_connection(r.id)?}
+    if r.kind=="confirm" {
+        let files=Vec.new<PackageFile>()
+        return decide_goal(["goal_result",r.id.clone(),r.token.clone(),choice.clone()],mut files)?
+    }
+    "Error: unknown review"
+}

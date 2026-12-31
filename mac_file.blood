@@ -1,0 +1,127 @@
+namespace bloodlink
+
+// The central, peripheral delegate and NSStreams share the calling run loop.
+// No callbacks reference Blood stack memory or grant state. Only this photo
+// session retains the channel, and all paths close both streams on exit.
+priv fn mac_file_mode() -> u64 needs {MacBle} {
+    MacBle.string(MacBle.cls(c"NSString"),MacBle.sel(c"stringWithUTF8String:"),c"kCFRunLoopDefaultMode")
+}
+
+fn mac_file_reply(obj: u64,peer: u64,channel: u64,error: u64) needs {MacBle} {
+    let waiting=MacBle.sel(c"blOpening")
+    if peer==0 || MacBle.get(obj,waiting)!=peer {
+        // A late open cannot attach to a different or completed request.
+        if channel!=0 && channel!=MacBle.get(obj,MacBle.sel(c"blChannel")) {
+            MacBle.action(mac_get(channel,c"inputStream"),MacBle.sel(c"close"))
+            MacBle.action(mac_get(channel,c"outputStream"),MacBle.sel(c"close"))
+        }
+        return
+    }
+    MacBle.put(obj,waiting,0,1)
+    if error!=0 || channel==0 {return}
+    if mac_get(channel,c"peer")!=peer || MacBle.psm(channel,MacBle.sel(c"PSM"))!=MENTRA_FILE_PSM {
+        MacBle.action(mac_get(channel,c"inputStream"),MacBle.sel(c"close"))
+        MacBle.action(mac_get(channel,c"outputStream"),MacBle.sel(c"close"))
+        return
+    }
+    MacBle.put(obj,MacBle.sel(c"blChannel"),channel,1)
+}
+
+priv fn mac_file_drain(obj: u64,input: u64) needs {MacBle} {
+    let buffer=MacBle.get(obj,MacBle.sel(c"blFileBytes"))
+    if buffer==0 || MacBle.get(obj,MacBle.sel(c"blFileEnd"))!=0 {return}
+    let chunk=std.bytes.Bytes.new()
+    chunk.resize(4096,0)
+    // Bound each callback so revocation and the transfer timeout still run.
+    for i in 0..16u64 {
+        if mac_get(input,c"hasBytesAvailable")==0 {break}
+        let n=MacBle.stream_read(input,MacBle.sel(c"read:maxLength:"),mut chunk.slice_mut(0,4096))
+        if n<=0 || n>4096 {
+            MacBle.put(obj,MacBle.sel(c"blFileEnd"),input,1)
+            return
+        }
+        if mac_get(buffer,c"length")+n.to_u64()>65536 || MacBle.get(obj,MacBle.sel(c"blPhoto"))==0 {
+            MacBle.put(obj,MacBle.sel(c"blFileFault"),input,1)
+            return
+        }
+        MacBle.append_data(buffer,MacBle.sel(c"appendBytes:length:"),chunk.view_range(0,n.to_u64()))
+    }
+}
+
+@c_fn("bl_cb_stream")
+pub fn cb_stream(obj: u64,cmd: u64,stream: u64,event: u64) {
+    if std.os.target() is .MacOs {
+        provide {MacBle} {
+            if stream==0 || stream!=MacBle.get(obj,MacBle.sel(c"blFileInput")) {return}
+            if (event & 2)!=0 {mac_file_drain(obj,stream)}
+            if (event & 24)!=0 {MacBle.put(obj,MacBle.sel(c"blFileEnd"),stream,1)}
+        }
+    }
+}
+
+fn mac_file_attach(obj: u64,input: u64,output: u64) needs {MacBle} {
+    let run=mac_get(MacBle.cls(c"NSRunLoop"),c"currentRunLoop")
+    let mode=mac_file_mode()
+    let data=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+    MacBle.put(obj,MacBle.sel(c"blFileBytes"),data,1)
+    MacBle.put(obj,MacBle.sel(c"blFileInput"),input,1)
+    MacBle.put(obj,MacBle.sel(c"blFileOutput"),output,1)
+    let _=MacBle.one(input,MacBle.sel(c"setDelegate:"),obj)
+    for stream in [input,output] {
+        let _=MacBle.two(stream,MacBle.sel(c"scheduleInRunLoop:forMode:"),run,mode)
+        MacBle.action(stream,MacBle.sel(c"open"))
+    }
+}
+
+fn mac_file_close(obj: u64) needs {MacBle} {
+    MacBle.put(obj,MacBle.sel(c"blOpening"),0,1)
+    let input=MacBle.get(obj,MacBle.sel(c"blFileInput"))
+    let output=MacBle.get(obj,MacBle.sel(c"blFileOutput"))
+    if input!=0 {
+        let _=MacBle.one(input,MacBle.sel(c"setDelegate:"),0)
+        let run=mac_get(MacBle.cls(c"NSRunLoop"),c"currentRunLoop")
+        let mode=mac_file_mode()
+        for stream in [input,output] {
+            MacBle.action(stream,MacBle.sel(c"close"))
+            let _=MacBle.two(stream,MacBle.sel(c"removeFromRunLoop:forMode:"),run,mode)
+        }
+    }
+    for key in [c"blFileInput",c"blFileOutput",c"blFileEnd",c"blFileFault",c"blFileBytes",c"blChannel"] {
+        MacBle.put(obj,MacBle.sel(key),0,1)
+    }
+}
+
+// An explicit open failure leaves GATT subscribed. An unresolved channel
+// negotiation must not race a shutter request.
+fn mac_file_open(obj: u64,peer: u64,g: SampleGrant) -> str needs {MacBle,std.sys.Clock,std.sys.Fs} {
+    if g.action!="camera.capture" || !sample_valid(g) {return "Error: photo permission changed"}
+    let open=MacBle.sel(c"openL2CAPChannel:")
+    if MacBle.one(peer,MacBle.sel(c"respondsToSelector:"),open)==0 {return "gatt"}
+    let waiting=MacBle.sel(c"blOpening")
+    MacBle.put(obj,waiting,peer,1)
+    MacBle.open_psm(peer,open,MENTRA_FILE_PSM)
+    let limit=std.sys.Clock.now()+4000000000
+    while MacBle.get(obj,waiting)!=0 && std.sys.Clock.now()<limit && mac_get(peer,c"state")==2 && sample_valid(g) {mac_tick()}
+    if MacBle.get(obj,waiting)!=0 {return "Error: file channel open unresolved. No capture sent."}
+    let channel=MacBle.get(obj,MacBle.sel(c"blChannel"))
+    if channel==0 {return "gatt"}
+    let input=mac_get(channel,c"inputStream")
+    let output=mac_get(channel,c"outputStream")
+    if input==0 || output==0 {
+        MacBle.action(input,MacBle.sel(c"close"))
+        MacBle.action(output,MacBle.sel(c"close"))
+        mac_file_close(obj)
+        return "gatt"
+    }
+    mac_file_attach(obj,input,output)
+    let deadline=std.sys.Clock.now()+2000000000
+    while std.sys.Clock.now()<deadline && mac_get(peer,c"state")==2 && sample_valid(g) {
+        let a=mac_get(input,c"streamStatus")
+        let b=mac_get(output,c"streamStatus")
+        if a>=5 || b>=5 {break}
+        if a==2 && b==2 {return "l2cap"}
+        mac_tick()
+    }
+    mac_file_close(obj)
+    "gatt"
+}

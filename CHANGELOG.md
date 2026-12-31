@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 preview
+
+- Review inspections, choose individual permissions, confirm outcomes and revoke access in chat with a trusted MCP host. Clients without form support leave requests pending.
+- Diagnose failed calls with `doctor`. Investigate public documentation and reproduce failures offline before requesting another live operation.
+- Add an experimental macOS Mentra Live driver for one photo and up to five seconds of microphone input per approved action. The driver negotiates Bluetooth file transport, checks packet integrity and keeps private samples separate from the public catalog.
+- Verify JPEG delivery over L2CAP and bounded microphone input on physical glasses. Test GATT fallback, malformed packets, approval expiry, cancellation and revocation with offline fixtures.
+
 ## 0.7.0 preview
 
 - Ask what the user wants to accomplish. Keep each goal private and resolve the required actions against the current adapter, installed packages and the local registry.

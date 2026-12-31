@@ -1,0 +1,132 @@
+namespace bloodlink
+
+// MCP form elicitation is host traffic, separate from the agent's calls.
+// One outstanding form per process. The nonce is never part of tool output.
+struct OpenReview {
+    call: mcp.CallId
+    nonce: str
+    review: ChatReview
+    expires: i64
+}
+struct ChatState {
+    forms: bool = false
+    waiting: Option<OpenReview> = .None
+}
+
+fn chat_supports_form(line: [u8]) -> bool fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(line)
+    if doc.field("method")?.as_str()?!="initialize" {return false}
+    let params=doc.field("params")?
+    let version=params.field("protocolVersion")?.as_str()?
+    if version!="2025-06-18" && version!="2025-11-25" {return false}
+    let caps=params.field("capabilities")?.field("elicitation")?
+    if caps.get_field("form")? is .Some(form) {return form.kind()? is .Object}
+    caps.next_field()?.is_none()
+}
+
+fn chat_reply(mut session: mcp.Session,id: mcp.CallId,result: str) {
+    let out=if result.starts_with("Error:") {mcp.Tool.Result.error(result.clone())} else {mcp.Tool.Result.text(result.clone())}
+    let _=session.reply_tool(id,move out)
+}
+
+fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str)
+    needs {std.sys.Stdio,std.sys.Random,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
+    fails {std.sys.IoError} {
+    if state.waiting is .Some(w) && epoch()>=w.expires {
+        chat_reply(mut session,w.call,"Error: chat review expired. No decision recorded.")
+        state.waiting=.None
+    }
+    let doc=std.json.Cursor.new(line)
+    if (try doc.get_field("method")) is .Ok(.None) {
+        if state.waiting is .Some(w) {
+            // A response cannot be submitted through a tools/call argument.
+            let .Ok(id)=try doc.field("id") else {return}
+            if (id.as_str() ?? "")!=w.nonce {return}
+            let choice=chat_selection(w.review,line,w.nonce) ?? ""
+            let result=if choice.is_empty() && (w.review.kind=="access" || w.review.kind=="permit") {
+                let field=if w.review.kind=="access" {"request_id"} else {"investigation_id"}
+                "{\"stage\":\"pending\",\"$field\":\"${w.review.id}\",\"next\":\"No decision recorded. Wait for the owner before requesting review again.\"}"
+            } else {answer_review(w.review,agent,choice) ?? "Error: review could not be completed"}
+            chat_reply(mut session,w.call,result)
+            state.waiting=.None
+            return
+        }
+        // A late response after cancellation or completion has no authority.
+        if (try doc.field("id")) is .Ok(id) && (id.as_str() ?? "").starts_with("bl-") {return}
+    }
+    let starting=session.phase() is .Uninitialized
+    let event=session.feed(line)
+    if starting && session.phase() is .Initializing {state.forms=chat_supports_form(line) ?? false}
+    let .Some(ev)=move event else {return}
+    match move ev {
+        .Cancelled {call,..} => {
+            if state.waiting is .Some(w) && call is .Some(cancelled) && w.call==cancelled {state.waiting=.None}
+        }
+        .CallTool(call) => {
+            let .Ok(args)=try call.decode<Request>() else {
+                chat_reply(mut session,call.id,"Error: invalid BloodLink arguments")
+                return
+            }
+            let revisit=args.action=="request_review"
+            let ask=args.action=="investigate" || args.action=="request_access" ||
+                    args.action=="use_adapter" || args.action=="use_bridge"
+            if (ask || revisit) && state.waiting.is_some() {
+                chat_reply(mut session,call.id,"Error: finish the open chat decision first")
+                return
+            }
+            if revisit && (!args.input.is_empty() || !args.capability.is_empty() || !args.expected.is_empty()) {
+                chat_reply(mut session,call.id,"Error: supply only the ID or alias for review")
+                return
+            }
+            let result=if revisit {"Error: no matching review or this client cannot display permission forms"}
+                else {execute_as(args,agent)}
+            if state.forms && (revisit || (ask && !result.starts_with("Error:"))) {
+                let field=if args.action=="request_access" {"request_id"} else {"investigation_id"}
+                let id=if revisit {args.target.clone()} else {std.json.Cursor.new(result).str_or(field,"") ?? ""}
+                if (chat_review(id,agent) ?? .None) is .Some(r) {
+                    let bytes=std.sys.Random.bytes(16) ?? []
+                    if bytes.len()==16 {
+                        let nonce="bl-${std.enc.hex_str(bytes.view_of())}"
+                        let form=review_form(r,nonce)
+                        if form.len()<=session.max_message_bytes() {
+                            std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(form))?
+                            state.waiting=.Some(OpenReview {call:call.id,nonce:move nonce,review:move r,expires:epoch()+900})
+                            return
+                        }
+                    }
+                }
+            }
+            chat_reply(mut session,call.id,result)
+        }
+        _ => ()
+    }
+}
+
+// The pinned MCP runner dispatches client requests only. Reuse its bounded
+// line framing, session lifecycle, cancellation and output queue, intercepting
+// only responses to our own outstanding server request.
+fn chat_run(mut session: mcp.Session,agent: str) -> u8
+    needs {std.sys.Stdio,std.sys.Random,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
+    fails {std.sys.IoError,mcp.Error,mcp.stdio.Error} {
+    let runner=mcp.stdio.Runner.new()
+    let framer=mcp.LineFramer.new(session.max_message_bytes())?
+    let buf=std.bytes.Bytes.new()
+    let line=std.bytes.Bytes.new()
+    let state=ChatState {}
+    loop {
+        buf.clear()
+        if std.sys.Stdio.read_in_max(mut buf,8192)?==0 {return 0}
+        let offset=0u64
+        while offset<buf.len() {
+            match framer.feed(buf.view_range(offset,buf.len()),mut line) {
+                .Line(n) => {
+                    offset+=n
+                    chat_line(mut session,mut state,line.view_of(),agent)?
+                }
+                .TooLong(n) => {offset+=n;session.reject_oversized()}
+                .NeedMore => {break}
+            }
+            if !runner.flush(mut session)? {return 0}
+        }
+    }
+}

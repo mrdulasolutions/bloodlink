@@ -317,6 +317,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
             resolve_known(h)?
             exercise(h,"")?
             exercise(h,"assistant")?
+            chat_workflow(h)?
         } catch {
             Failure {reason} => { std.sys.Stdio.eprintln("Investigation failed: $reason"); return 1 }
             _ => ?
@@ -324,4 +325,82 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
         std.sys.Stdio.write_out("Investigation, profile isolation, build handoff, scoped consent, evidence and revocation passed.\n")?
         0
     }
+}
+
+fn receive(mut child: std.sys.IoChild) -> str needs {std.sys.Process} fails {std.sys.IoError, Failure} {
+    let bytes=std.bytes.Bytes.new()
+    while bytes.len()<262144 {
+        if child.read_stdout_some(mut bytes)?==0 {break}
+        if bytes.byte(bytes.len()-1)==10 {return bytes.into_str_lossy()}
+    }
+    fail Failure {reason:"missing chat response"}
+}
+
+fn chat_call(mut child: std.sys.IoChild,id: u64,call: Call,answer: str="") -> str
+    needs {std.sys.Process} fails {std.sys.IoError,std.json.Bad,Failure} {
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodlink\",\"arguments\":${std.json.encode(call)}}}\n")?
+    if !answer.is_empty() {
+        let form=receive(mut child)?
+        let prompt=std.json.Cursor.new(form)
+        expect((prompt.str_or("method","") ?? "")=="elicitation/create","expected host form for ${call.action}. Got $form")?
+        let nonce=prompt.field("id")?.as_str()?
+        expect(nonce.starts_with("bl-") && !prompt.field("params")?.field("message")?.as_str()?.is_empty(),"bad form")?
+        let reply="{\"jsonrpc\":\"2.0\",\"id\":\"$nonce\",\"result\":{\"action\":\"accept\",\"content\":$answer}}\n"
+        child.write_all(reply)?
+    }
+    let line=receive(mut child)?
+    let rpc=std.json.Cursor.new(line)
+    expect(rpc.field("id")?.as_u64()?==id,"wrong host call association")?
+    let result=rpc.field("result")?
+    let text=result.field("content")?.index(0)?.field("text")?.as_str()?
+    expect(!result.bool_or("isError",false)?,"chat ${call.action} failed $text")?
+    text.clone()
+}
+
+fn chat_workflow(h: Harness) needs {std.sys.Process,std.sys.Net,std.sys.Clock}
+    fails {std.sys.IoError,std.json.Bad,Failure} {
+    let child=std.sys.spawn_io(command(h,["mcp","--agent","helper","--chat"]),std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Capture,own_group:true,reset_sigpipe:true
+    })?
+    chat_exchange(h,mut child) catch {
+        Failure {reason} => {child.abort();fail Failure {reason}}
+        std.sys.IoError {kind,path} => {child.abort();fail std.sys.IoError {kind,path}}
+        std.json.Bad { .. } => {child.abort();fail Failure {reason:"invalid chat JSON"}}
+    }
+    let out=child.close()?
+    expect(out.status==.Code {code:0},"chat MCP failed ${out.stderr}")?
+}
+
+fn chat_exchange(h: Harness,mut child: std.sys.IoChild) needs {std.sys.Process,std.sys.Net,std.sys.Clock}
+    fails {std.sys.IoError,std.json.Bad,Failure} {
+        child.write_all(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"chat-test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#)?
+        let _=receive(mut child)?
+        let endpoint="tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
+        let allow=r#"{"a0":true}"#
+        let start=chat_call(mut child,2,Call {action:"investigate",target:move endpoint,input:"lamp-bridge"},allow)?
+        let id=std.json.Cursor.new(start).field("investigation_id")?.as_str()?
+        let _=chat_call(mut child,3,Call {action:"probe",target:id.clone()})?
+        let _=chat_call(mut child,4,Call {action:"goal",target:id.clone(),input:"Read the lamp",capability:"brightness.read"})?
+        let grant=chat_call(mut child,5,Call {action:"request_access",target:id.clone(),input:"lamp-bridge",capability:"brightness.read"},allow)?
+        let alias=std.json.Cursor.new(grant).field("target")?.as_str()?
+        expect(alias.starts_with("@device-") && grant.contains("brightness.read"),"unexpected chat grant")?
+        idle(h,"chat permissions")?
+        let _=tool(h,"helper",.AuthorizedRead,Call {action:"invoke",target:alias.clone(),capability:"brightness.read"})?
+        let health=chat_call(mut child,9,Call {action:"doctor",target:alias.clone(),capability:"brightness.read"})?
+        expect(health.contains("\"code\":\"reply\"") && !health.contains("127.0.0.1"),"unexpected doctor response")?
+        idle(h,"offline diagnosis")?
+        let done=chat_call(mut child,6,Call {action:"request_review",target:id.clone()},allow)?
+        expect(done.contains("\"stage\":\"complete\""),"outcome missing")?
+        // Cancel a host prompt. A late affirmative answer must be ignored.
+        let revoke=Call {action:"request_review",target:alias.clone()}
+        child.write_all("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodlink\",\"arguments\":${std.json.encode(revoke)}}}\n")?
+        let form=receive(mut child)?
+        let nonce=std.json.Cursor.new(form).field("id")?.as_str()?
+        child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10}}\n")?
+        child.write_all("{\"jsonrpc\":\"2.0\",\"id\":\"$nonce\",\"result\":{\"action\":\"accept\",\"content\":$allow}}\n")?
+        expect(chat_call(mut child,11,Call {action:"connections"})?.contains(alias),"late form answer was accepted")?
+        let _=chat_call(mut child,7,revoke,allow)?
+        expect(chat_call(mut child,8,Call {action:"connections"})?=="[]","chat revoke failed")?
 }

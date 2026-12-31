@@ -1,0 +1,191 @@
+namespace bloodlink
+
+test "BES advertises 800 bytes only to peers explicitly supporting file payload v2" {
+    for flag in ["true","false","1","null","\"true\""] {
+        let body="{\"type\":\"glasses_ready\",\"readyId\":\"check\",\"wire_caps\":{\"file_payload_v2\":$flag}}"
+        let ready=sample_command(body,false)
+        let .Some(peer)=sample_ready_reply(ready.view_of(),"check") else {assert false;return}
+        assert peer.file_v2==(flag=="true")
+        if flag!="true" {assert file_payload_offer(peer,false).is_none();continue}
+        for little in [true,false] {
+            let .Some(frame)=file_payload_offer(peer,little) else {assert false;return}
+            let payload=frame.view_of()[5..frame.len()-2]
+            let obj=std.json.Cursor.new(payload)
+            assert obj.field("C")?.as_str()?=="cs_file_payload"
+            let inner=obj.field("B")?.as_str()?
+            assert std.json.Cursor.new(inner).field("max")?.as_u64()?==800
+            assert frame.byte(if little {3u64} else {4u64}).to_u64()==payload.len()
+            assert obj.get_field("W")?.is_none()
+        }
+    }
+    let legacy=sample_command(r#"{"type":"glasses_ready"}"#,true)
+    let .Some(old)=sample_ready_reply(legacy.view_of(),"check") else {assert false;return}
+    assert !old.file_v2 && file_payload_offer(old,true).is_none()
+    assert MENTRA_FILE_PSM==201
+}
+
+priv fn packet_pair() -> std.bytes.Bytes {
+    let wire=std.bytes.Bytes.new()
+    let first=picture_packet(false)
+    let second=picture_packet(true)
+    wire.push_bytes(first.view_of())
+    wire.push_bytes(second.view_of())
+    wire
+}
+
+test "K900 stream reads survive every possible split and coalesced frames on either transport" {
+    let bytes=packet_pair()
+    let id="I100000001"
+    for use_stream in [true,false] {
+        for cut in 0..bytes.len() {
+            let pipe=photo_pipe(use_stream,true)
+            assert photo_feed(mut pipe,bytes.view_of()[0..cut],id)
+            assert !photo_done(pipe.photo)
+            assert photo_feed(mut pipe,bytes.view_of()[cut..bytes.len()],id)
+            assert photo_done(pipe.photo) && pipe.tail.len()==0 && pipe.received==bytes.len()
+            assert !photo_feed(mut pipe,bytes.view_of(),id)
+        }
+    }
+    let pipe=photo_pipe(true,false)
+    for i in 0..bytes.len() {assert photo_feed(mut pipe,bytes.view_of()[i..i+1],id)}
+    assert photo_done(pipe.photo)
+}
+
+priv fn full_file_packet() -> std.bytes.Bytes {
+    let buf=std.bytes.Bytes.new()
+    buf.push_str("##1")
+    buf.push_u16_be(800)
+    buf.push_u16_be(0)
+    buf.push_u32_be(800)
+    buf.push_str("I100000001.jpg")
+    buf.push_u16_be(0)
+    buf.push_u16_be(2)
+    buf.push_u16_be(65496)
+    for i in 0..796u64 {buf.push_byte(0)}
+    buf.push_u16_be(65497)
+    buf.push_byte(175)
+    buf.push_byte(36)
+    buf.push_byte(36)
+    buf
+}
+
+test "only a negotiated file channel accepts large packets and fallback never splices streams" {
+    let file=full_file_packet()
+    assert file.len()==832
+    let id="I100000001"
+    for channel in [false,true] {
+        for negotiated in [false,true] {
+            let pipe=photo_pipe(channel,negotiated)
+            assert photo_feed(mut pipe,file.view_of(),id)==(channel && negotiated)
+            assert photo_done(pipe.photo)==(channel && negotiated)
+        }
+    }
+    let full=packet_pair()
+    let stream=photo_pipe(true,true)
+    let notifications=photo_pipe(false,false)
+    assert photo_feed(mut stream,full.view_of()[0..50],id)
+    assert !photo_done(stream.photo)
+    assert photo_feed(mut notifications,full.view_of(),id)
+    assert photo_done(notifications.photo) && !photo_done(stream.photo)
+    let wrong=photo_pipe(true,true)
+    assert !photo_feed(mut wrong,full.view_of(),"I900000000")
+    let giant=std.bytes.Bytes.new()
+    giant.resize(65537,0)
+    let bad=photo_pipe(true,true)
+    assert !photo_feed(mut bad,giant.view_of(),id)
+    corrupt_sample(mut file.slice_mut(829,830))
+    assert !photo_feed(mut bad,file.view_of(),id)
+    assert bad.photo.bytes.len()==0
+}
+
+// Run the real Foundation stream delegate with an in-memory source and a
+// memory sink. There is no central manager, peripheral, radio or sensor.
+test "Mac file stream opens, drains K900 packets and detaches on the Foundation run loop" {
+    if !(std.os.target() is .MacOs) {return}
+    provide {MacBle,std.sys.Clock.Live} {
+        let pool=mac_get(MacBle.cls(c"NSAutoreleasePool"),c"new")
+        defer {MacBle.action(pool,MacBle.sel(c"drain"))}
+        let obj=mac_delegate()
+        assert obj!=0
+        defer {MacBle.action(obj,MacBle.sel(c"release"))}
+        let peer=mac_get(MacBle.cls(c"NSObject"),c"new")
+        defer {MacBle.action(peer,MacBle.sel(c"release"))}
+        MacBle.put(obj,MacBle.sel(c"blOpening"),peer,1)
+        MacBle.three(obj,MacBle.sel(c"peripheral:didOpenL2CAPChannel:error:"),peer,0,peer)
+        assert MacBle.get(obj,MacBle.sel(c"blOpening"))==0
+        assert MacBle.get(obj,MacBle.sel(c"blChannel"))==0 && MacBle.get(obj,MacBle.sel(c"blError"))==0
+        let image=transfer_jpeg()?
+        let wire=transfer_frames(image.view_of(),800)
+        let data=MacBle.data(MacBle.cls(c"NSData"),MacBle.sel(c"dataWithBytes:length:"),wire.view_of())
+        let input=MacBle.one(MacBle.cls(c"NSInputStream"),MacBle.sel(c"inputStreamWithData:"),data)
+        let output=mac_get(MacBle.cls(c"NSOutputStream"),c"outputStreamToMemory")
+        assert input!=0 && output!=0
+        MacBle.put(obj,MacBle.sel(c"blPhoto"),data,1)
+        mac_file_attach(obj,input,output)
+        let buf=MacBle.get(obj,MacBle.sel(c"blFileBytes"))
+        for i in 0..10u64 {
+            mac_tick()
+            if mac_get(buf,c"length")==wire.len() {break}
+        }
+        let pipe=photo_pipe(true,true)
+        assert mac_get(buf,c"length")==wire.len()
+        assert mac_photo_drain(buf,mut pipe,"I100000001")
+        assert photo_done(pipe.photo) && pipe.photo.bytes.view_of().eq(image.view_of()) && mac_get(buf,c"length")==0
+        mac_file_close(obj)
+        assert MacBle.get(obj,MacBle.sel(c"blFileInput"))==0 && MacBle.get(obj,MacBle.sel(c"blFileBytes"))==0
+        assert mac_get(input,c"streamStatus")==6 && mac_get(output,c"streamStatus")==6
+    }
+}
+
+// A synthetic 8x8 grayscale JPEG with a 9600-byte comment forces multiple
+// 4096-byte Foundation reads, with packet boundaries inside those reads.
+priv fn transfer_jpeg() -> std.bytes.Bytes fails {std.Malformed} {
+    let header=std.enc.hex_decode_vec("ffd8ffe000104a46494600010100000100010000fffe2582")?
+    let rest=std.enc.hex_decode_vec("ffdb00430001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc0000b080008000801011100ffc40026000100000000000000000000000000000000100100000000000000000000000000000000ffda0008010100003f003fffd9")?
+    let image=std.bytes.Bytes.new()
+    image.push_bytes(header.view_of())
+    for i in 0..9600u64 {image.push_byte(65)}
+    image.push_bytes(rest.view_of())
+    image
+}
+
+priv fn transfer_frames(image: [u8],maximum: u64) -> std.bytes.Bytes {
+    let wire=std.bytes.Bytes.new()
+    let start=0u64
+    while start<image.len() {
+        let end=start+maximum
+        if end>image.len() {end=image.len()}
+        wire.push_str("##1")
+        wire.push_u16_be((end-start).to_u16())
+        wire.push_u16_be((start/maximum).to_u16())
+        wire.push_u32_be(image.len().to_u32())
+        wire.push_str("I100000001.jpg")
+        wire.push_u16_be(0)
+        wire.push_u16_be(2)
+        let sum=0u64
+        for byte in image[start..end] {sum+=byte.to_u64()}
+        wire.push_bytes(image[start..end])
+        wire.push_byte((sum%256).to_u8())
+        wire.push_byte(36)
+        wire.push_byte(36)
+        start=end
+    }
+    wire
+}
+
+test "both file paths recover the same JPEG including a short last packet" {
+    let image=transfer_jpeg()?
+    for fast in [false,true] {
+        let pipe=photo_pipe(fast,true)
+        let wire=transfer_frames(image.view_of(),pipe.ceiling)
+        let pos=0u64
+        while pos<wire.len() {
+            let end=pos+if fast {4096u64} else {173u64}
+            if end>wire.len() {end=wire.len()}
+            assert photo_feed(mut pipe,wire.view_of()[pos..end],"I100000001")
+            pos=end
+        }
+        assert photo_format(pipe.photo)=="jpg"
+        assert pipe.photo.bytes.view_of().eq(image.view_of())
+    }
+}

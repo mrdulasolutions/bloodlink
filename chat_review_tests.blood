@@ -1,0 +1,55 @@
+namespace bloodlink
+
+test "host permission forms reject incomplete, ambiguous, unsolicited and non-boolean responses" {
+    let r=ChatReview {id:"sample",kind:"access",message:"Approve",keys:["read","write"],titles:["Read","Write"]}
+    let nonce="test"
+    let line=r#"{"jsonrpc":"2.0","id":"test","result":{"action":"accept","content":{"a0":true,"a1":false}}}"#
+    assert chat_selection(r,std.bytes.of_str(line),nonce)?=="read"
+    assert chat_selection(r,std.bytes.of_str(line),"other")?.is_empty()
+    let bad:Vec<str>=[line.replace("true","false"),line.replace("true","1"),line.replace("true","\"yes\""),
+        line.replace("a1","a0"),line.replace("a1","a2"),line.replace("accept","cancel"),line.replace("accept","decline"),
+        line.replace("\"id\"","\"method\":\"tools/call\",\"id\""),line.replace("\"id\"","\"id\":\"test\",\"id\""),
+        line.replace("\"result\"","\"error\":{},\"result\""),"$line$line"]
+    for response in bad {assert (chat_selection(r,std.bytes.of_str(response),nonce) ?? "").is_empty()}
+    let decline=r#"{"jsonrpc":"2.0","id":"test","result":{"action":"decline"}}"#
+    assert chat_selection(r,std.bytes.of_str(decline),nonce)?=="!decline"
+    let intro=r#"{"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{}}}}"#
+    assert chat_supports_form(std.bytes.of_str(intro))?
+    assert chat_supports_form(std.bytes.of_str(intro.replace("2025-11-25","2025-06-18")))?
+    assert !chat_supports_form(std.bytes.of_str(intro.replace("2025-11-25","2024-11-05")))?
+    assert !chat_supports_form(std.bytes.of_str(intro.replace(":{}}",":{\"url\":{}}}")))?
+    assert !(chat_supports_form(std.bytes.of_str(intro.replace("elicitation","tools"))) ?? false)
+}
+
+test "in-chat consent pins an agent, physical endpoint, requested subset and expiry" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let raw=r#"{"schema":2,"id":"pilot","version":"1.0.0","name":"Simulated meter","transport":"network","actions":[{"id":"sample.read","op":"line.request","value":"SAMPLE?"},{"id":"reset","op":"line.request","value":"RESET"}]}"#
+        let _=install_definition(raw,"")?
+        let req=Request {action:"investigate",target:"tcp:192.0.2.4:3001",input:"pilot"}
+        let id=study_id(start_study(req,"pilot")?)?
+        assert chat_review(id,"other")?.is_none()
+        let .Some(first)=chat_review(id,"pilot")? else {assert false;return}
+        assert first.message.contains("192.0.2.4") && first.message.contains("No socket")
+        assert answer_review(first,"pilot","")?.starts_with("Error:")
+        assert answer_review(first,"pilot","permit")?.contains("permitted")
+        assert answer_review(first,"pilot","permit")?.starts_with("Error:")
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"pilot")?
+        let ask=Request {action:"request_access",target:id.clone(),input:"pilot",capability:"reset,sample.read"}
+        let rid=proposal_id(request_access_as(ask,"pilot")?)?
+        let .Some(review)=chat_review(rid,"pilot")? else {assert false;return}
+        assert chat_review(rid,"other")?.is_none()
+        assert review.titles[0].contains("53414d504c453f0a") && review.titles[1].contains("change device state")
+        let _=answer_review(review,"pilot","sample.read")?
+        assert answer_review(review,"pilot","reset")?.starts_with("Error:")
+        let alias="@${review.token}"
+        let .Some(link)=resolve_connection(alias)? else {assert false;return}
+        assert link.adapter.actions.len()==1 && link.adapter.actions[0].id=="sample.read"
+        let id2=proposal_id(request_access_as(ask,"pilot")?)?
+        let .Some(stale)=chat_review(id2,"pilot")? else {assert false;return}
+        std.sys.Clock.Test.advance(std.time.seconds(901))
+        assert answer_review(stale,"pilot","reset")?.starts_with("Error:")
+        let .Some(stop)=chat_review(alias,"pilot")? else {assert false;return}
+        assert answer_review(stop,"other","revoke")?.starts_with("Error:")
+        assert answer_review(stop,"pilot","revoke")?.contains("revoked")
+    }
+}

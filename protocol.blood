@@ -47,7 +47,15 @@ fn protocol_session_as(target: str, steps: str, agent: str) -> str
     let .Some(plan) = prepare_protocol(target,route,steps) else {
         return "Error: expected 1 to 16 authorized serial or TCP capability calls with valid input"
     }
-    protocol_exchange(route.endpoint,route.baud,plan)
+    let result=protocol_exchange(route.endpoint,route.baud,plan)
+    if result.starts_with("Error:") {
+        let index=0u64
+        for i in 0..plan.steps.len() {
+            if result.contains("step ${i+1} ") || result.contains("step ${i+1}.") || result.ends_with("step ${i+1}") {index=i;break}
+        }
+        return diagnostic_failure(plan.key,plan.steps[index].action.id,result)
+    }
+    move result
 }
 
 fn stream_call(endpoint: str, baud: u64, op: Operation, input: str) -> str
@@ -112,6 +120,7 @@ fn protocol_run(port: std.os.Fd, tcp: bool, plan: ProtocolPlan) -> str
         if plan.target.is_empty() { return move value }
         if !protocol_authorized(plan) { return "Error: connection changed or revoked during step $index" }
         let evidence = if step.action.op == "bridge.call" { "bridge_reply" } else { "transport_reply" }
+        record_diagnostic(plan.key,step.action.id,"ok")
         log_activity(plan.target,plan.adapter,step.action.id,evidence,epoch())
         if plan.record { note_success(plan.key,step.action.id,evidence) }
         results.push("{\"capability\":\"${step.action.id}\",\"op\":\"${step.action.op}\",\"evidence\":\"$evidence\",\"value\":$value}")

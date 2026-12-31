@@ -94,6 +94,8 @@ fn reserved_finding(adapter: Adapter, id: str) -> bool {
 
 priv fn operation_detail(op: Operation) -> str {
     if op.op == "ble.inspect" { return "Discover Bluetooth services and characteristics for the Mentra connection." }
+    if op.op=="ble.photo_once" { return "Check controller and app readiness, set Bluetooth transfer size and take one audible photo with the indicator on. Retrieve over Bluetooth to private local storage. No gallery copy requested." }
+    if op.op=="ble.audio_once" { return "Check controller and app readiness and sample up to five seconds of glasses microphone audio over Bluetooth to private local storage. Send stop and disconnect." }
     if op.op == "ble.battery" { return "Send a Bluetooth query for battery percentage and voltage." }
     if op.op == "ble.status" { return "Send a Bluetooth query for readiness and charging status, if reported." }
     if op.op == "usb.describe" { return "Read USB descriptors and interface information from Linux." }
@@ -113,6 +115,8 @@ priv fn operation_evidence(op: Operation) -> str {
     if op.op == "bridge.call" { return "The bridge replied. Physical device identity and effects remain unconfirmed." }
     if stream_operation(op.op) { return "The transport returned data. Physical device identity and effects remain unconfirmed." }
     if op.op == "usb.describe" || op.op == "usb.field" { return "Linux returned USB descriptor data." }
+    if op.op=="ble.photo_once" { return "Received a framed JPEG or AVIF from the selected glasses. Check that it decodes before confirming the result." }
+    if op.op=="ble.audio_once" { return "Received LC3 audio from the glasses and ended the sample." }
     if op.op == "ble.inspect" { return "Bluetooth service and characteristic discovery succeeded. Telemetry requires separate calls." }
     "The Bluetooth endpoint returned a matching telemetry reply."
 }

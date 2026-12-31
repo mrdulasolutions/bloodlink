@@ -5,7 +5,7 @@ namespace bloodlink
 const OWNER: str = "@owner"
 
 fn agent_actions(scoped: bool) -> Vec<str> {
-    let names: Vec<str> = ["connections","capabilities","invoke","verify","session","inspect","profile"]
+    let names: Vec<str> = ["connections","capabilities","doctor","invoke","verify","session","inspect","profile"]
     if !scoped {
         for key in ["add","add_offline","research","discover","onboard","draft","adapter_spec","draft_test","draft_encode",
             "goal","use_adapter","use_bridge","investigate","probe","report","finding","draft_record","draft_attest","catalog_review","request_access","devices","registry","workflow","loop","demo"] {
@@ -23,6 +23,7 @@ fn execute(req:Request)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os
 
 fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Clock,http.Client} {
     if !allowed(req.action) {return "Error: unknown or local-only action"}
+    if req.action=="doctor" {return device_doctor(req,agent) ?? "Error: cannot review this target"}
     if req.action=="goal" || req.action=="use_adapter" || req.action=="use_bridge" || req.action=="investigate" || req.action=="probe" || req.action=="report" || req.action=="finding" {
         return investigation_call(req,agent) ?? "Error: investigation unavailable"
     }
@@ -45,7 +46,7 @@ fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,Seri
 
 fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.7 | A device runtime for agents
+        return r#"BloodLink 0.8 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
   add_offline "PUBLIC MODEL" [SELECTOR]     Match locally without an online search
@@ -89,16 +90,17 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   sdk --help | registry --help              Develop or distribute adapters
   search [TERM] | install ID_OR_FILE [SHA256]
   update | publish FILE [--submit]          Sync or contribute via GitHub
-  doctor | --version | mcp [--agent LABEL | @NAME ...]
+  doctor [@NAME [CAPABILITY] | ID]        Check runtime or diagnose a failure offline
+  --version | mcp [--agent LABEL [--chat] | @NAME ...]
 Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.7.0"}
-    if cmd=="doctor" {
+    if cmd=="--version" {return "BloodLink 0.8.0"}
+    if cmd=="doctor" && args.len()==1 {
         let drivers: Vec<str> = ["serial","tcp","bridge"]
         if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
-        if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live") }
-        return "{\"version\":\"0.7.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+        if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live"); drivers.push("mentra-live-sample") }
+        return "{\"version\":\"0.8.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
     }
     if cmd=="connect" && args.len()==2 && args[1]=="--help" {
         return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]

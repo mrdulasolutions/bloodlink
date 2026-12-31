@@ -64,6 +64,7 @@ fn config(s: State) -> str {
         if !valid_name(s.agent) || !s.targets.is_empty() { return "" }
         args.push("--agent")
         args.push(s.agent.clone())
+        args.push("--chat")
     } else {
         if s.targets.is_empty() { return "" }
         for t in s.targets { args.push(t.clone()) }

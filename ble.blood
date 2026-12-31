@@ -46,7 +46,7 @@ priv fn ble_scan(bus: u64, supported_only: bool, mut scanning: bool) -> Vec<BleT
     targets
 }
 
-fn ble_search(mut peers: Vec<BlePeer>, supported_only: bool) -> str needs { BlueBus, MacBle, std.sys.Clock } {
+fn ble_search(mut peers: Vec<BlePeer>, supported_only: bool) -> str needs { BlueBus, MacBle, std.sys.Clock, std.sys.Fs } {
     if std.os.target() is .MacOs { return mac_search(mut peers,supported_only,"","") }
     if !(std.os.target() is .Linux) { return "Error: Bluetooth discovery requires macOS or Linux" }
     let bus = 0u64
@@ -59,12 +59,12 @@ fn ble_search(mut peers: Vec<BlePeer>, supported_only: bool) -> str needs { Blue
     std.json.encode(peers)
 }
 
-pub fn ble_devices() -> str needs { BlueBus, MacBle, std.sys.Clock } {
+pub fn ble_devices() -> str needs { BlueBus, MacBle, std.sys.Clock, std.sys.Fs } {
     let peers = Vec.new<BlePeer>()
     ble_search(mut peers,true)
 }
 
-pub fn ble_read(address: str, action: str) -> str needs { BlueBus, MacBle, std.sys.Clock } {
+pub fn ble_read(address: str, action: str) -> str needs { BlueBus, MacBle, std.sys.Clock, std.sys.Fs } {
     if std.os.target() is .MacOs {
         if !mac_selector(address) { return "Error: use the macOS BLE selector from discovery" }
         let peers = Vec.new<BlePeer>()

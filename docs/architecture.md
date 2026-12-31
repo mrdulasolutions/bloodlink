@@ -1,6 +1,6 @@
 # Runtime architecture
 
-One typed request crosses the CLI or MCP boundary. The local CLI additionally owns approval, installation, development and publication.
+One typed request crosses the CLI or MCP boundary. The CLI and trusted chat host can relay owner decisions. Publication stays behind a separate local owner command.
 
 ```mermaid
 flowchart TD
@@ -44,6 +44,8 @@ flowchart TD
 | Module | Contract |
 |---|---|
 | [CLI](../main.blood) and [MCP](../mcp_server.blood) | Explicit agent action list. Owner commands stay local and scoped servers check each requested name |
+| [Host session](../chat_session.blood) and [review](../chat_review.blood) | Negotiate optional forms, correlate responses with the initiating tool call and revalidate subjects before applying owner decisions |
+| [Doctor](../doctor.blood) | Classify local failures and prepare offline checks and agent research without storing raw replies or granting access |
 | [Investigation](../investigation.blood) and [inbox](../inbox.blood) | Pin the device and client, check permission, cache the inspection and queue owner decisions |
 | [Goal planner](../goals.blood) | Match all required capabilities against installed and catalog definitions. Bind owner confirmation to fresh replies under active grants |
 | [Outcome review](../goal_review.blood) and [package generator](../contribution.blood) | Check the goal token, reconstruct a public file list from the pinned definition and generated examples, and require a separate digest-bound owner submission |

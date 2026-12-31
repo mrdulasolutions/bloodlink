@@ -79,6 +79,10 @@ priv fn exercise(dir: str, listener: std.os.Fd, mcp: bool, disconnect: bool)
         if reply.status != (.Code { code: 1 }) || !reply.stderr.contains("step 1") {
             fail Mismatch { message:"truncated reply should fail without retry" }
         }
+        let check=std.sys.Process.run_status(child_command(dir,["doctor","@sample","probe.start"])?)?
+        if check.status!=(.Code {code:0}) || !check.stdout.contains("\"code\":\"timeout\"") || !check.stdout.contains("\"live_access\":false") {
+            fail Mismatch {message:"doctor failed to identify the disconnected session step"}
+        }
         return
     }
     if reply.status != (.Code { code: 0 }) { fail Mismatch { message:"app failed: ${reply.stderr}" } }

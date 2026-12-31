@@ -7,6 +7,8 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 | `add "PUBLIC MODEL" [SELECTOR]` | Search GitHub using the public model and match approved connections or local devices. For MCP, set `target` to the public model and put the optional selector in `input` |
 | `add_offline "PUBLIC MODEL" [SELECTOR]` | Match local devices and prepare queries without contacting GitHub. Uses the same fields as `add` |
 | `research "PUBLIC MODEL"` | Search GitHub without scanning hardware and return web searches for the agent |
+| `doctor @NAME [CAPABILITY]` or `doctor ID` | [Diagnose](doctor.md) a granted operation or permitted inspection offline. Bare CLI `doctor` lists runtime information |
+| `request_review` (chat MCP only) | Prompt the trusted host about the supplied pending ID, outcome, package preview or connection alias. The agent cannot supply a decision |
 | `discover [SELECTOR]` | Find local endpoints and candidate adapters without online research |
 | `onboard SELECTOR [ID]` | Inspect the selected endpoint and optionally prepare an offline draft using the ID in `capability` |
 | `draft ID MANIFEST_JSON FIXTURES_JSON` | Test and store a new local draft. Send `target`, `input` and `expected` over MCP |
@@ -61,7 +63,7 @@ Grant hardware operations with `allow` or `connect` first. Named development cli
 | `revoke @NAME`, `revoke` | End one connection or all grants |
 | `activity [@NAME]` | Show up to 100 recent successful operations with names and times. Payloads and addresses are omitted |
 | `doctor`, `--version`, `--help` | Inspect the runtime |
-| `mcp [--agent LABEL \| @NAME ...]` | Use a distinct label for each development client or expose specific existing aliases to an operational client |
+| `mcp [--agent LABEL [--chat] \| @NAME ...]` | Use a distinct label for each development client or expose specific existing aliases to an operational client |
 | `sdk --help` | Show scaffold, validation, fixture, source and attestation commands |
 | `registry --help` | Show local registry operations and [index tools](../REGISTRY.md) |
 | `search [TERM]`, `install ID` | Search the active snapshot or install an indexed record |
