@@ -1,0 +1,77 @@
+namespace bloodlink
+
+test "quick binds installed definition, selector, action and agent without a reusable connection" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let raw=r#"{"schema":2,"id":"reading","name":"Reading","transport":"network","version":"1.0.0","actions":[{"id":"serial.read","op":"line.request","value":"*IDN?"}]}"#
+        let req=Request {action:"quick",target:"tcp:127.0.0.1:9000",input:"reading",capability:"serial.read"}
+        assert quick_review(req,"agent",0).is_none()
+        let _=install_definition(raw,"")?
+        let .Some(form)=quick_review(req,"agent",2) else {assert false;return}
+        assert form.message.contains("2a49444e3f0a") && form.message.contains("agent") && form.message.contains(req.target)
+        assert form.keys==["serial.read"] && form.lookup_ms==2 && review_form(form,"test").contains("\"default\":false")
+        let p=QuickPermit {agent:"agent",endpoint:req.target.clone(),adapter:"reading",action:req.capability.clone(),
+            key:registry_digest("test"),digest:form.token.clone(),until:std.sys.Clock.now()+1000000000}
+        assert quick_valid(p)
+        assert connections(OWNER)?=="[]"
+        req.expected="allow"
+        assert quick_review(req,"agent",0).is_none()
+        req.expected=""
+        req.capability="serial.read,serial.read"
+        assert quick_review(req,"agent",0).is_none()
+        req.capability="serial.read"
+        req.target="serial:/tmp/wrong"
+        assert quick_review(req,"agent",0).is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert !quick_valid(p)
+        p.until=std.sys.Clock.now()+1000000000
+        std.sys.write_text(".local/registry/reading.json",raw.replace("*IDN?","RESET"))?
+        assert !quick_valid(p)
+    }
+}
+
+test "one chat decision for local AV cannot authorize a different sensor, receiver or selector" {
+    if !(std.os.target() is .MacOs) {return}
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let req=Request {action:"quick",target:"ble:00000000-1212-3434-5656-000000000000",input:"mentra-live-sample",capability:"av.stream"}
+        let .Some(form)=quick_review(req,"pilot",0) else {assert false;return}
+        assert form.message.contains("encrypted local") && form.message.contains("8 seconds") && !form.message.contains("RTMPS")
+        let choice=r#"{"jsonrpc":"2.0","id":"a","result":{"action":"accept","content":{"a0":true}}}"#
+        assert chat_selection(form,choice,"a")?=="av.stream"
+        assert chat_selection(form,choice,"b")?==""
+        assert chat_selection(form,choice.replace("true","false"),"a")?==""
+        let p=QuickPermit {endpoint:req.target.clone(),adapter:req.input.clone(),agent:"pilot",digest:form.token.clone(),
+            action:"av.stream",key:registry_digest("test"),until:std.sys.Clock.now()+1000000000}
+        let g=SampleGrant {target:req.target.clone(),key:p.key.clone(),action:p.action.clone(),goal:p.digest.clone(),
+            dir:".local/test",receiver:"rtmps://other.example/live",quick:.Some(p.clone())}
+        assert !sample_valid(g)
+        g.receiver="srt://10.1.2.3:55000?passphrase=00112233445566778899aabbccddeeff"
+        assert sample_valid(g)
+        g.action="camera.capture"
+        assert !sample_valid(g)
+        g.action="av.stream"
+        g.target="ble:00000000-1212-3434-5656-000000000001"
+        assert !sample_valid(g)
+        assert connections(OWNER)?=="[]" && !std.sys.Fs.exists(".local/sample-claims")?
+    }
+}
+
+test "stream startup aliases, causes and stop confirmation stay separate" {
+    let base=r#"{"type":"stream_status","streamId":"demo","status":"STATUS","errorDetails":"WiFi disconnected secret-private-label"}"#
+    let s=AvState {}
+    for name in ["starting","initializing","connecting","STREAMING_STARTED","active"] {
+        av_event(mut s,base.replace("STATUS",name),"demo")
+        assert !s.failed && !s.stopped
+    }
+    assert s.live
+    av_event(mut s,base.replace("STATUS","error"),"demo")
+    assert s.failed && s.fault=="wifi" && !s.stopped
+    av_event(mut s,base.replace("STATUS","stopped"),"demo")
+    let msg=av_failure(s,true,false,true,250)
+    assert s.stopped && diagnostic_code(msg)=="stream_wifi" && !msg.contains("secret")
+    let slow=AvState {}
+    av_event(mut slow,base.replace("STATUS","connecting"),"demo")
+    assert diagnostic_code(av_failure(slow,true,false,false,12000))=="stream_startup_timeout"
+    assert !slow.failed && !slow.live
+    av_event(mut slow,base.replace("STATUS","unexpected"),"demo")
+    assert slow.failed && slow.fault=="unknown_status" && !slow.stopped
+}

@@ -8,9 +8,14 @@ struct SampleGrant {
     goal: str
     dir: str
     receiver: str = ""
+    quick: Option<QuickPermit> = .None
 }
 
 fn sample_valid(g: SampleGrant) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    if g.quick is .Some(p) {
+        return p.key==g.key && p.action==g.action && p.endpoint==g.target && p.adapter=="mentra-live-sample" &&
+            p.digest==g.goal && quick_valid(p) && (p.action!="av.stream" || local_sender(g.receiver))
+    }
     let .Some(r)=resolve_connection(g.target) ?? .None else { return false }
     if r.profile_key!=g.key || r.adapter.id!="mentra-live-sample" || r.investigation.is_empty() ||
        sdk_find(r.adapter,g.action)==r.adapter.actions.len() { return false }
@@ -26,13 +31,17 @@ fn capture_sample(target: str,r: Route,op: Operation,receiver: str="") -> str ne
     let .Some(s)=active_study(r.investigation,r.agent) else { return "Error: missing sample investigation" }
     let dir=".local/samples/${r.profile_key}-${op.id}"
     let g=SampleGrant {target:target.clone(),key:r.profile_key.clone(),action:op.id.clone(),goal:goal_binding(s),dir:dir.clone(),receiver:receiver.clone()}
-    if !sample_valid(g) { return "Error: no active sample approval" }
+    run_sample(move g,r.endpoint)
+}
+
+fn run_sample(move g:SampleGrant,endpoint:str) -> str needs {MacBle,std.sys.Clock,std.sys.Fs} {
+    if !(std.os.target() is .MacOs) || !mac_selector(endpoint) || !sample_valid(g) { return "Error: no active sample approval" }
     if !sdk_dir(".local",false) || !sdk_dir(".local/samples",true) { return "Error: no private sample directory" }
     let .Some(lock)=std.sys.Fs.try_lock_path(".local/samples/session") ?? .None else {return "Error: media session busy"}
     defer lock.release()
-    if std.sys.Fs.exists(dir) ?? true {return "Error: one-time permission already used"}
+    if std.sys.Fs.exists(g.dir) ?? true {return "Error: one-time permission already used"}
     let peers=Vec.new<BlePeer>()
-    mac_find(mut peers,true,r.endpoint,"sample",.Some(move g))
+    mac_find(mut peers,true,endpoint,"sample",.Some(move g))
 }
 
 // Reserve the single use atomically immediately before the first sensor write.

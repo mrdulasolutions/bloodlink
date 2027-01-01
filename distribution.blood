@@ -47,7 +47,7 @@ fn stage_catalog(dir: str, revision: str, pin: str) -> bool
 }
 fn update_catalog(args:Vec<str>, work:str) -> str needs {std.sys.Fs,http.Client} fails {std.sys.IoError,std.Malformed} {
     let pinned="0a8aaf74fa256554eb3db0306b54d6537a4b3a3ac4e0ea870569f92fec93c023"
-    let revision=if args.len()==1 {"2d7b6864b7c723768996cebb82f693f87f8c6aa4"} else if args.len()==3 {args[1].clone()} else {return "Error: update [REVISION SHA256]"}
+    let revision=if args.len()==1 {"2a2e08189412fd5e4c896ea671a9340c16359a98"} else if args.len()==3 {args[1].clone()} else {return "Error: update [REVISION SHA256]"}
     let pin=if args.len()==1 {pinned} else {args[2].clone()}
     if !usb_hex(revision,40) || !usb_hex(pin,64) {return "Error: invalid catalog pins"}
     let path="$work/catalog"

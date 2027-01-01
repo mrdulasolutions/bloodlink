@@ -8,6 +8,7 @@ Use these commands after `./bloodlink`. CLI results use stdout. A rejected actio
 | `add_offline "PUBLIC MODEL" [SELECTOR]` | Match local devices and prepare queries without contacting GitHub. Uses the same fields as `add` |
 | `research "PUBLIC MODEL"` | Search GitHub without scanning hardware and return web searches for the agent |
 | `doctor @NAME [CAPABILITY]` or `doctor ID` | [Diagnose](doctor.md) a granted operation or permitted inspection offline. Bare CLI `doctor` lists runtime information |
+| `quick` (chat MCP only) | One host approval for one fixed action on an installed adapter. Supply adapter in `input`, one ID in `capability` and endpoint in `target` (optional for unique Mentra discovery). Serial uses 9600 baud. No saved alias, arbitrary input or external broadcast |
 | `request_review` (chat MCP only) | Prompt the trusted host about the supplied pending ID, outcome, package preview or connection alias. The agent cannot supply a decision |
 | `discover [SELECTOR]` | Find local endpoints and candidate adapters without online research |
 | `onboard SELECTOR [ID]` | Inspect the selected endpoint and optionally prepare an offline draft using the ID in `capability` |

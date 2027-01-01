@@ -25,13 +25,23 @@ Try “Connect my glasses to this agent.” For example, a successful [Mentra Li
 >
 > **Agent** — Do you want live video or occasional photos? Where should the audio and images go, and when should capture stop?
 
-The agent translates your answer into a [device goal](docs/goals.md). BloodLink checks for reusable adapters before proposing new work. The current Mentra adapter can inspect services and query battery and readiness. The [experimental Mac driver](docs/mentra.md#local-mac-sample-driver) has delivered a single JPEG and recorded a bounded microphone sample on physical glasses. Live streams still need development and separate permission. Describing the task turns nothing on.
+The agent translates your answer into a [device goal](docs/goals.md). BloodLink checks for reusable adapters before proposing new work. The current Mentra adapter can inspect services and query battery and readiness. The [experimental Mac driver](docs/mentra.md#local-mac-sample-driver) has delivered a single JPEG and recorded a bounded microphone sample on physical glasses. Timed Wi-Fi observations require a compatible receiver and separate permission. Describing the task turns nothing on.
 
 For a supported protocol the agent can build a missing adapter, run offline fixtures and request a limited live test. You review the commands and choose the allowed actions. After each required action returns a result, BloodLink asks **“Did the result do what you wanted?”** A retry requires fresh results.
 
 If you confirm a new, eligible integration, BloodLink asks whether to contribute it. Decline or request a private preview in the conversation. The preview contains the public adapter, documentation, permission list and new synthetic tests. Submission requires a separate local command. See the [oscilloscope walkthrough](examples/rigol-ds1054z/README.md) for a complete example using a TCP simulator.
 
 If your client lacks forms, the optional macOS **Requests** panel and local owner commands remain available. On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation, `review REQUEST_ID` to inspect proposed actions and `allow REQUEST_ID glasses --only battery.read` to grant a subset. Use `deny REQUEST_ID` to decline. The investigation and grant end independently with `end ID` and `revoke @glasses`.
+
+## One request for a known device
+
+When you already know the device and operation, ask for it directly. A trusted chat host can use `quick` with an installed adapter. For example, to identify a TCP instrument that supports `*IDN?`, the agent supplies its local endpoint and a single capability.
+
+```json
+{"action":"quick","input":"tcp-instrument","target":"tcp:127.0.0.1:9000","capability":"identity.read"}
+```
+
+Review the endpoint, operation, fixed command bytes and destination in one prompt. Approving runs it once, returns the reply or a diagnosis, and ends access. You can see how long discovery and execution took, excluding the time you spent deciding. No reusable connection is created. For a new protocol, repeated use or commands with variable input, use the investigation workflow above.
 
 ## Run the Mentra Live reference example
 
@@ -42,7 +52,7 @@ The [public media package](packages/mentra-live-sample/README.md) walks through 
 ./bloodlink sdk test-file catalog/mentra-live-sample.json packages/mentra-live-sample/fixtures.json
 ```
 
-Expect three passing actions. To [let an agent see and hear](packages/mentra-live-sample/README.md#give-the-agent-eyes-and-ears), ask it to try `media_demo` and verify both attachment types. Use `observe` for one Bluetooth photo or WAV, or both in sequence. For a timed Wi-Fi feed install `ffmpeg-full` on the Mac, run `./bloodlink media-test` and select `av.stream`. The agent receives up to six frames and audio after stop. Each observation requires fresh permission to share. External RTMPS broadcasting remains a separate choice. See [device details](docs/mentra.md).
+Expect three passing actions. To [let an agent see and hear](packages/mentra-live-sample/README.md#give-the-agent-eyes-and-ears), ask it to try `media_demo` and verify both attachment types. For a single action use [one request in chat](docs/mentra.md#one-request-in-a-prepared-chat). Use `observe` on an approved alias for a Bluetooth photo and WAV in sequence. For a timed Wi-Fi feed install `ffmpeg-full` on the Mac, run `./bloodlink media-test` and select `av.stream`. The agent receives up to six frames and audio after stop. Each observation requires fresh permission to share. External RTMPS broadcasting remains a separate choice. See [device details](docs/mentra.md).
 
 ## When a device fails
 
@@ -173,4 +183,4 @@ The [runtime](docs/architecture.md) handles permissions and device I/O. The [SDK
 ./bloodlink sdk plan field-probe
 ```
 
-Edit the local manifest and fixtures to match the documented protocol. Search the pinned catalog with `./bloodlink search`. Use `./bloodlink registry updates` and [review changes](REGISTRY.md#upgrade-behavior) before upgrading installed adapters. `./bloodlink update` refreshes the [reviewed snapshot](https://github.com/mrdulasolutions/bloodlink-registry/tree/2d7b6864b7c723768996cebb82f693f87f8c6aa4/catalog). Review the [agent workflow](WORKFLOW.md), [contribution guide](CONTRIBUTING.md) and [security notes](SECURITY.md) before sharing anything. Keep addresses, local grants and observations private.
+Edit the local manifest and fixtures to match the documented protocol. Search the pinned catalog with `./bloodlink search`. Use `./bloodlink registry updates` and [review changes](REGISTRY.md#upgrade-behavior) before upgrading installed adapters. `./bloodlink update` refreshes the [reviewed snapshot](https://github.com/mrdulasolutions/bloodlink-registry/tree/2a2e08189412fd5e4c896ea671a9340c16359a98/catalog). Review the [agent workflow](WORKFLOW.md), [contribution guide](CONTRIBUTING.md) and [security notes](SECURITY.md) before sharing anything. Keep addresses, local grants and observations private.

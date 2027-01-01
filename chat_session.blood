@@ -43,6 +43,14 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
             let .Ok(id)=try doc.field("id") else {return}
             if (id.as_str() ?? "")!=w.nonce {return}
             let choice=chat_selection(w.review,line,w.nonce) ?? ""
+            if w.review.kind=="quick" {
+                let answer=if more_input || choice.is_empty() || choice=="!decline" {
+                    mcp.Tool.Result.error("Error: one-time action cancelled. No device connected.")
+                } else {quick_execute(w.review,choice,agent,w.nonce)}
+                let _=session.reply_tool(w.call,move answer)
+                state.waiting=.None
+                return
+            }
             if w.review.kind=="observe" {
                 let response=if choice.is_empty() || choice=="!decline" || more_input {
                     mcp.Tool.Result.error("Error: observation declined or interrupted. No media sent.")
@@ -85,13 +93,14 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
                 let _=session.reply_tool(call.id,media_demo())
                 return
             }
+            let quick=args.action=="quick"
             let observe=args.action=="observe"
             let broadcast=args.action=="invoke" && args.capability=="av.stream" && connection_name(args.target) &&
                 (resolve_connection(args.target) ?? .None) is .Some(link) && link.agent==agent && link.adapter.id=="mentra-live-sample"
             let revisit=args.action=="request_review"
             let ask=args.action=="investigate" || args.action=="request_access" ||
                     args.action=="use_adapter" || args.action=="use_bridge"
-            if (ask || revisit || broadcast || observe) && state.waiting.is_some() {
+            if (quick || ask || revisit || broadcast || observe) && state.waiting.is_some() {
                 chat_reply(mut session,call.id,"Error: finish the open chat decision first")
                 return
             }
@@ -99,14 +108,41 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
                 chat_reply(mut session,call.id,"Error: supply only the ID or alias for review")
                 return
             }
-            let result=if observe {"Error: observe needs trusted chat forms and a fresh media grant. Specify only @alias and the granted capability."}
+            let result=if quick {"Error: quick needs a trusted chat form, a single supported action and a matching installed adapter. No device connected."}
+                else if observe {"Error: observe needs trusted chat forms and a fresh media grant. Specify only @alias and the granted capability."}
                 else if broadcast {"Error: use a trusted chat host with forms and an av.stream grant. Supply no arguments."}
                 else if revisit {"Error: no matching review or this client cannot display permission forms"}
                 else {execute_as(args,agent)}
-            if state.forms && (observe || broadcast || revisit || (ask && !result.starts_with("Error:"))) {
+            if state.forms && (quick || observe || broadcast || revisit || (ask && !result.starts_with("Error:"))) {
                 let field=if args.action=="request_access" {"request_id"} else {"investigation_id"}
                 let id=if revisit {args.target.clone()} else {std.json.Cursor.new(result).str_or(field,"") ?? ""}
-                let review=if observe {observe_review(args,agent)} else if broadcast {av_review(args,agent)} else {chat_review(id,agent) ?? .None}
+                let review=if quick {
+                    let start=std.sys.Clock.now()
+                    // Check local prerequisites before scanning or spending a host decision.
+                    if args.input=="mentra-live-sample" && args.capability=="av.stream" {
+                        if !(std.os.target() is .MacOs) || !(std.sys.Fs.exists(FFMPEG) ?? false) {
+                            chat_reply(mut session,call.id,"Error: this receiver needs macOS and Homebrew ffmpeg-full. No device access.")
+                            return
+                        }
+                        if mac_lan().is_empty() {
+                            chat_reply(mut session,call.id,"Error: no private IPv4 on en0. Check the Mac's Wi-Fi. No device access.")
+                            return
+                        }
+                    }
+                    if args.target.is_empty() && (args.input=="mentra-live" || args.input=="mentra-live-sample") &&
+                        args.expected.is_empty() && (load_adapter(args.input) ?? .None) is .Some(candidate) &&
+                        quick_operation(candidate,args.capability).is_some() {
+                        let peers=Vec.new<BlePeer>()
+                        let found=ble_search(mut peers,true)
+                        if found.starts_with("Error:") || peers.len()!=1 {
+                            let msg=if found.starts_with("Error:") {found.clone()} else if peers.is_empty() {"Error: no Mentra Live advertising. Wake the glasses."} else {"Error: multiple Mentra devices. Use discover and select one."}
+                            chat_reply(mut session,call.id,"$msg Discovery ${(std.sys.Clock.now()-start)/1000000} ms. No device connected.")
+                            return
+                        }
+                        args.target=peers[0].address.clone()
+                    }
+                    quick_review(args,agent,(std.sys.Clock.now()-start)/1000000)
+                } else if observe {observe_review(args,agent)} else if broadcast {av_review(args,agent)} else {chat_review(id,agent) ?? .None}
                 if review is .Some(r) {
                     let bytes=std.sys.Random.bytes(16) ?? []
                     if bytes.len()==16 {
@@ -114,7 +150,7 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
                         let form=review_form(r,nonce)
                         if form.len()<=session.max_message_bytes() {
                             std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(form))?
-                            state.waiting=.Some(OpenReview {call:call.id,nonce:move nonce,review:move r,expires:epoch()+if broadcast || observe {120} else {900}})
+                            state.waiting=.Some(OpenReview {call:call.id,nonce:move nonce,review:move r,expires:epoch()+if quick || broadcast || observe {120} else {900}})
                             return
                         }
                     }

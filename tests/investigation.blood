@@ -1,5 +1,5 @@
 // Run every request through the built app in a fresh workspace. The TCP peer
-// accepts one independently checked read per run, after both owner decisions.
+// accepts one independently checked read per approved operation.
 namespace investigationcheck
 
 struct Harness {
@@ -38,7 +38,7 @@ fn owner(h: Harness, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Net
     out.stdout.trim()
 }
 
-fn lamp(h: Harness) -> bool needs { std.sys.Net, std.sys.Clock } {
+fn lamp(h: Harness,instrument:bool=false) -> bool needs { std.sys.Net, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 5_000_000_000
     while std.sys.Clock.now() < deadline {
         let .Ok(peer) = try std.sys.Net.accept_nonblocking(h.listener) else {
@@ -46,14 +46,15 @@ fn lamp(h: Harness) -> bool needs { std.sys.Net, std.sys.Clock } {
             continue
         }
         defer std.sys.Net.close_quiet(move peer)
-        let request = "{\"capability\":\"brightness.read\",\"input\":\"\"}\n"
+        let request = if instrument {"*IDN?\n"} else {"{\"capability\":\"brightness.read\",\"input\":\"\"}\n"}
         let data = std.bytes.Bytes.new()
         while data.len()<request.len() && std.sys.Clock.now()<deadline {
             let n = std.sys.Net.recv_upto(peer,mut data,512) ?? 0
             if n==0 { std.sys.Clock.sleep(std.time.millis(5)) }
         }
         if !data.view_of().eq(request) { return false }
-        return (try std.sys.Net.send(peer,"{\"value\":\"37\"}\n")).is_ok()
+        let reply=if instrument {"Instrument OK\n"} else {"{\"value\":\"37\"}\n"}
+        return (try std.sys.Net.send(peer,reply)).is_ok()
     }
     false
 }
@@ -379,6 +380,29 @@ fn chat_exchange(h: Harness,mut child: std.sys.IoChild) needs {std.sys.Process,s
         let _=receive(mut child)?
         let endpoint="tcp:127.0.0.1:${std.sys.Net.local_port(h.listener)?}"
         let allow=r#"{"a0":true}"#
+        let _=owner(h,["install","tcp-instrument"])?
+        let once=Call {action:"quick",target:endpoint.clone(),input:"tcp-instrument",capability:"identity.read"}
+        let _=tool(h,"helper",.Denied,once)?
+        for n in [12u64,13u64] {
+            child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodlink\",\"arguments\":${std.json.encode(once)}}}\n")?
+            let form=receive(mut child)?
+            let prompt=std.json.Cursor.new(form)
+            expect(prompt.field("method")?.as_str()?=="elicitation/create" && form.contains("2a49444e3f0a"),"missing fixed command review")?
+            let nonce=prompt.field("id")?.as_str()?
+            idle(h,"waiting for quick approval")?
+            let decision=if n==12 {"decline"} else {"accept"}
+            let reply="{\"jsonrpc\":\"2.0\",\"id\":\"$nonce\",\"result\":{\"action\":\"$decision\",\"content\":$allow}}\n"
+            child.write_all(reply)?
+            if n==13 {expect(lamp(h,true),"expected one *IDN? request")?}
+            let line=receive(mut child)?
+            let response=std.json.Cursor.new(line)
+            expect(response.field("id")?.as_u64()?==n,"wrong one-shot association")?
+            if n==12 {expect(line.contains("cancelled"),"declined quick action ran")?}
+            else {expect(line.contains("Instrument OK") && line.contains("Access ended."),"missing quick result or timing")?}
+            child.write_all(reply)?
+            expect(chat_call(mut child,n+2,Call {action:"connections"})?=="[]","quick left an alias")?
+            idle(h,"replayed quick decision")?
+        }
         let start=chat_call(mut child,2,Call {action:"investigate",target:move endpoint,input:"lamp-bridge"},allow)?
         let id=std.json.Cursor.new(start).field("investigation_id")?.as_str()?
         let _=chat_call(mut child,3,Call {action:"probe",target:id.clone()})?

@@ -36,11 +36,11 @@ priv fn mac_lan() -> str needs {std.sys.Process} {
     move ip
 }
 
-priv fn receiver_args(dir:str,synthetic:bool) -> std.sys.Command {
+priv fn receiver_args(dir:str,synthetic:bool,short:bool) -> std.sys.Command {
     let cmd=std.sys.command(FFMPEG)
     cmd.cwd=dir.clone()
     cmd.env=.Some(["PATH=/usr/bin:/bin","HOME=$dir"])
-    let rate=if synthetic {"fps=1,scale=480:-2"} else {"fps=1/5:round=up,scale=480:-2"}
+    let rate=if synthetic {"fps=1,scale=480:-2"} else if short {"fps=1/2:round=up,scale=480:-2"} else {"fps=1/5:round=up,scale=480:-2"}
     cmd.args=["-hide_banner","-nostdin","-loglevel","error","-n","-protocol_whitelist","file,srt",
         "-format_whitelist","concat,mpegts","-f","concat","-safe","0","-analyzeduration","1000000","-probesize","1000000","-i","listener.ffconcat",
         "-map","0:v:0","-vf",rate,"-frames:v","6","-q:v","5","-t","30","-f","image2","frame-%d.jpg",
@@ -90,10 +90,13 @@ fn receiver_blocks(dir:str,synthetic:bool) -> mcp.Tool.Result needs {std.sys.Fs}
     move result
 }
 
-fn receive_live(form:ChatReview,agent:str) -> mcp.Tool.Result
+fn receive_live(form:ChatReview,agent:str,quick:Option<QuickPermit> = .None) -> mcp.Tool.Result
     needs {std.sys.Process,std.sys.Random,std.sys.Fs,std.sys.Clock,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net} {
     let synthetic=form.kind=="loopback"
-    if !synthetic && (form.kind!="observe" || form.keys!=["av.stream"] || !observe_current(form,agent)) {
+    if quick is .Some(p) && (form.kind!="quick" || p.agent!=agent || p.action!="av.stream" || !quick_valid(p)) {
+        return mcp.Tool.Result.error("Error: one-time decision expired")
+    }
+    if !synthetic && quick.is_none() && (form.kind!="observe" || form.keys!=["av.stream"] || !observe_current(form,agent)) {
         return mcp.Tool.Result.error("Error: live approval missing")
     }
     if !(std.os.target() is .MacOs) || !(std.sys.Fs.exists(FFMPEG) ?? false) {
@@ -115,13 +118,15 @@ fn receive_live(form:ChatReview,agent:str) -> mcp.Tool.Result
     // concat source is generated here from a validated interface and random bytes.
     let listen="srt://$host:$port?mode=listener&enforced_encryption=1&pbkeylen=16&listen_timeout=55000000&timeout=3000000&passphrase=$key"
     if !sdk_write("$dir/listener.ffconcat","ffconcat version 1.0\nfile '$listen'\n") {return mcp.Tool.Result.error("Error: ephemeral key unavailable")}
-    let cmd=receiver_args(dir,synthetic)
+    let cmd=receiver_args(dir,synthetic,quick.is_some())
     let .Ok(child)=try std.sys.spawn_io(cmd,std.sys.SpawnOptions {
         stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true
     }) else {return mcp.Tool.Result.error("Error: could not launch local receiver")}
     if (try child.wait_within(650000000)) is .Ok(.None) {
         let reply=if synthetic {
             if simulated_publisher(dir,port,key) {""} else {"Error: synthetic SRT publisher failed"}
+        } else if quick is .Some(p) {
+            quick_capture(p,"srt://$host:$port?passphrase=$key")
         } else {
             let req=Request {action:"invoke",target:form.id.clone(),capability:"av.stream"}
             let url="srt://$host:$port?passphrase=$key"
@@ -130,11 +135,14 @@ fn receive_live(form:ChatReview,agent:str) -> mcp.Tool.Result
         if !reply.starts_with("Error:") {let _=try child.wait_within(4000000000)}
         child.abort()
         if reply.starts_with("Error:") {return mcp.Tool.Result.error(reply)}
-        if !synthetic && (!observe_current(form,agent) || av_interrupted()) {
+        if !synthetic && ((quick.is_none() && !observe_current(form,agent)) || av_interrupted()) {
             return mcp.Tool.Result.error("Error: cancelled or revoked. No live media shared.")
         }
         let media=receiver_blocks(dir,synthetic)
-        if !synthetic {
+        if quick.is_some() && media.is_error() {
+            return mcp.Tool.Result.error("Error: stream receiver incomplete. Stop confirmed. Check local Wi-Fi, firewall and SRT support.")
+        }
+        if !synthetic && quick.is_none() {
             if media.is_error() {record_diagnostic(form.token,"av.stream","Error: stream receiver incomplete")}
             else {
                 record_diagnostic(form.token,"av.stream","ok")

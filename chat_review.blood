@@ -9,6 +9,8 @@ struct ChatReview {
     keys: Vec<str>
     titles: Vec<str>
     token: str = ""
+    adapter: str = ""
+    lookup_ms: u64 = 0
 }
 
 fn chat_review(id: str,agent: str) -> Option<ChatReview>

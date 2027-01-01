@@ -12,6 +12,20 @@ For “see and hear what I’m doing,” clarify whether the user wants a photo 
 
 The report links [camera](https://docs.mentraglass.com/bluetooth-sdk/camera-streaming), [audio](https://docs.mentraglass.com/bluetooth-sdk/audio) and [event](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/api-reference.md#react-native-events) documentation as development leads. Check [host support](https://docs.mentraglass.com/bluetooth-sdk/macos), firmware and privacy controls before implementing a driver. These capabilities cannot be granted in this adapter. The [model comparison](https://github.com/Mentra-Community/Mentra-Bluetooth-SDK-Starter-Kit/blob/main/docs/hardware-integration.md#model-differences) lists no built-in display for Live.
 
+### One request in a prepared chat
+
+With the Mac receiver ready and both attachment types verified, ask for one short video and audio observation. A trusted host can call BloodLink once.
+
+```json
+{"action":"quick","input":"mentra-live-sample","capability":"av.stream"}
+```
+
+Omitting `target` requires a single matching advertisement. A known local selector skips the full discovery window. The owner reviews the device, Bluetooth checks, both sensors and sharing with the named agent in one prompt. BloodLink waits up to 12 seconds for startup, requests stop after eight live seconds and delivers selected images and WAV audio after confirmed shutdown. Cancel to request an earlier stop. **Power off the glasses if the light stays on or shutdown is uncertain.** The chat provider may retain the response.
+
+The result includes elapsed times or Doctor guidance. Access ends after the attempt. No saved alias or automatic retry follows. For a single Bluetooth sample choose `camera.capture` or `microphone.sample`. For multiple operations use the investigation and alias workflow below.
+
+The driver recognizes the [Mentra SDK's startup and live states](https://github.com/Mentra-Community/mentra-bluetooth-sdk-ios/blob/0c7d9c1a9f9f9a4931ec995fd2a1673ee2c2327b/ios/Source/Streaming/StreamModels.swift#L456-L480). Only a matching stream ID can establish live or stopped status. The agent sees an allowlisted failure category and last stage, without the device's free-form error text.
+
 ## Local Mac sample driver
 
 The [public `mentra-live-sample` package](../packages/mentra-live-sample/README.md) is separate from `mentra-live`. It supports one photo (`camera.capture`), up to five seconds of local glasses audio (`microphone.sample`) and one separately approved [live session](#live-audio-and-video) (`av.stream`). No Mac microphone fallback is used. The original telemetry adapter and its grants cannot enable a sensor.

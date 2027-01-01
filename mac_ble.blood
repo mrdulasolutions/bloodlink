@@ -193,7 +193,25 @@ fn mac_find(mut peers: Vec<BlePeer>, supported_only: bool, address: str, action:
     if state != 5 { return "Error: Bluetooth controller unavailable" }
     let _ = MacBle.two(manager,MacBle.sel(c"scanForPeripheralsWithServices:options:"),0,0)
     let end = std.sys.Clock.now() + 6500000000
-    while std.sys.Clock.now() < end { mac_tick() }
+    // Full discovery still checks for ambiguous matches. A pinned connection
+    // can leave the scan immediately when that exact supported peer appears.
+    let checked=0u64
+    while std.sys.Clock.now() < end {
+        mac_tick()
+        if address.is_empty() {continue}
+        while checked<mac_get(found,c"count") {
+            let peer=MacBle.one(found,MacBle.sel(c"objectAtIndex:"),checked)
+            checked+=1
+            let id=mac_text(mac_get(mac_get(peer,c"identifier"),c"UUIDString"))
+            let selector="ble:$id"
+            if !mac_selector(selector) || std.text.ascii_upper_str(selector)!=std.text.ascii_upper_str(address) {continue}
+            let ad=mac_text(MacBle.get(peer,MacBle.sel(c"blName")))
+            let label=if ad.is_empty() {mac_text(mac_get(peer,c"name"))} else {ad.clone()}
+            if !ble_supported(label,selector) {continue}
+            let _=mac_get(manager,c"stopScan")
+            return mac_connected(manager,obj,peer,action,sample)
+        }
+    }
     let _ = mac_get(manager,c"stopScan")
     for i in 0..mac_get(found,c"count") {
         let peer = MacBle.one(found,MacBle.sel(c"objectAtIndex:"),i)

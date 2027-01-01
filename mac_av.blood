@@ -128,6 +128,7 @@ fn mac_av_session(obj:u64,peer:u64,tx:u64,little:bool,g:SampleGrant) -> str
     // Every exit after start goes through shutdown, even when its write ACK
     // never arrives. Leave time for an outstanding Bluetooth acknowledgement.
     let ok=sample_ack(obj,tx)
+    let live_at=0u64
     let keep=begin+5000000000
     let cancelled=false
     while ok && mac_get(peer,c"state")==2 && std.sys.Clock.now()<begin+27700000000 {
@@ -136,6 +137,8 @@ fn mac_av_session(obj:u64,peer:u64,tx:u64,little:bool,g:SampleGrant) -> str
         av_receive(obj,peer,tx,buf,id,little,mut ctrl,true)
         if ctrl.state.stopped || ctrl.state.failed {break}
         let now=std.sys.Clock.now()
+        if ctrl.state.live && live_at==0 {live_at=now}
+        if g.quick.is_some() && live_at!=0 && now>=live_at+8000000000 {break}
         if !ctrl.state.live && now>=begin+12000000000 {break}
         if now>=keep && now<begin+27700000000 {
             let ping=av_command("keep",id,"k$now",little)
@@ -162,7 +165,17 @@ fn mac_av_session(obj:u64,peer:u64,tx:u64,little:bool,g:SampleGrant) -> str
     }
     if !ctrl.state.stopped {return "Error: stream stop unconfirmed. Power off the glasses now."}
     if cancelled || !sample_valid(g) {return "Error: stream interrupted and stopped"}
-    if !ok || !live || early || ctrl.state.failed {return "Error: stream failed or ended early. Glasses confirmed stop."}
+    if !ok || !live || early || ctrl.state.failed {
+        return av_failure(ctrl.state,ok,early,live,(std.sys.Clock.now()-begin)/1000000)
+    }
     let protocol=if av_url(g.receiver) {"rtmps"} else {"srt"}
     "{\"streaming\":true,\"stopped\":true,\"protocol\":\"$protocol\",\"receiver_verified\":false,\"single_use\":true}"
+}
+
+fn av_failure(state:AvState,ok:bool,early:bool,live:bool,ms:u64) -> str {
+    let why=if !state.fault.is_empty() {state.fault.clone()}
+        else if !ok || state.failed {"write_ack"}
+        else if early {"early_stop"}
+        else if !live {"startup_timeout"} else {"ended"}
+    "Error: stream failed ($why). Last stage ${state.progress}, ${ms} ms from start. Glasses confirmed stop."
 }

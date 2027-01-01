@@ -1,0 +1,120 @@
+namespace bloodlink
+
+// This type is never decoded from tool arguments or persisted. Only a fresh
+// reply to the matching host form authorizes one dispatch in this process.
+struct QuickPermit {
+    key:str
+    endpoint:str
+    adapter:str
+    action:str
+    digest:str
+    agent:str
+    until:u64
+}
+
+fn quick_operation(a:Adapter,action:str) -> Option<Operation> {
+    for op in a.actions {
+        if op.id!=action {continue}
+        // No variable payloads, drafts, simulated readings or external receivers.
+        if op.op=="bridge.call" || operation_detail(op).is_empty() {return .None}
+        return .Some(op.clone())
+    }
+    .None
+}
+
+fn quick_review(req:Request,agent:str,lookup:u64) -> Option<ChatReview> needs {std.sys.Fs} {
+    if req.action!="quick" || !valid_adapter_id(agent) || !req.expected.is_empty() ||
+        req.target.is_empty() || req.target.len()>256 || !valid_adapter_id(req.input) {return .None}
+    let raw=registered_bytes(req.input) ?? ""
+    let .Some(a)=parse_adapter(raw) else {return .None}
+    let baud=if a.transport=="serial" {9600u64} else {0u64}
+    if a.id!=req.input || !endpoint_matches(a,req.target,baud) {return .None}
+    let .Some(op)=quick_operation(a,req.capability) else {return .None}
+    let details=if op.op=="ble.av_once" {
+        "Check the Bluetooth service, start camera AND microphone once, and send both over encrypted local Wi-Fi to this Mac. Observe for 8 seconds after startup, request stop within 30 seconds of starting and return up to six images and audio here after stop. Can interrupt another stream. Cancel to request early stop. If the light stays on, power off the glasses."
+    } else {operation_detail(op)}
+    if stream_operation(op.op) {
+        let .Some(wire)=protocol_frame(op,"") else {return .None}
+        if wire.len()>0 {details.push(" Fixed request bytes in hex  ${std.enc.hex_str(wire.view_of())}.")}
+    }
+    if baud>0 {details.push(" Serial rate 9600 baud.")}
+    let destination=if a.id=="mentra-live-sample" {"Share the captured media with $agent in this chat. The provider may process or retain it."}
+        else {"Share this result with $agent in this chat."}
+    let message="Allow $agent to connect to ${a.id} at ${std.json.encode(req.target)} now? $details $destination End access automatically after this attempt. No automatic retry."
+    .Some(ChatReview {kind:"quick",id:req.target.clone(),adapter:a.id.clone(),token:registry_digest(raw),
+        keys:[op.id.clone()],titles:["Allow ${op.id} once and disconnect"],message:move message,lookup_ms:lookup})
+}
+
+fn quick_valid(p:QuickPermit) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    if std.sys.Clock.now()>=p.until || !usb_hex(p.key,64) || !valid_adapter_id(p.agent) {return false}
+    let raw=registered_bytes(p.adapter) ?? ""
+    if raw.is_empty() || registry_digest(raw)!=p.digest {return false}
+    let .Some(a)=parse_adapter(raw) else {return false}
+    a.id==p.adapter && quick_operation(a,p.action).is_some()
+}
+
+fn quick_capture(p:QuickPermit,receiver:str) -> str needs {MacBle,std.sys.Fs,std.sys.Clock} {
+    if p.adapter!="mentra-live-sample" || !mac_selector(p.endpoint) || !quick_valid(p) ||
+        (p.action=="av.stream" && !local_sender(receiver)) || (p.action!="av.stream" && !receiver.is_empty()) {
+        return "Error: invalid one-time capture"
+    }
+    if !sdk_dir(".local",true) {return "Error: private workspace unavailable"}
+    let grant=SampleGrant {target:p.endpoint.clone(),key:p.key.clone(),action:p.action.clone(),goal:p.digest.clone(),
+        dir:".local/samples/${p.key}-${p.action}",receiver:receiver.clone(),quick:.Some(p.clone())}
+    run_sample(move grant,p.endpoint)
+}
+
+fn quick_dispatch(form:ChatReview,p:QuickPermit) -> mcp.Tool.Result
+    needs {std.sys.Process,std.sys.Random,std.sys.Fs,std.sys.Clock,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net} {
+    if !quick_valid(p) {return mcp.Tool.Result.error("Error: decision expired or adapter changed")}
+    if p.adapter=="mentra-live-sample" {
+        if p.action=="av.stream" {return receive_live(form,p.agent,.Some(p.clone()))}
+        let value=quick_capture(p,"")
+        if value.starts_with("Error:") {return mcp.Tool.Result.error(value)}
+        if av_interrupted() || !quick_valid(p) {return mcp.Tool.Result.error("Error: cancelled or expired. No attachment sent.")}
+        let .Some(block)=observed_sample(p.key,p.action,"{\"value\":$value}") else {
+            return mcp.Tool.Result.error("Error: attachment missing, changed or too large. Check local samples.")
+        }
+        let result=mcp.Tool.Result.text("Fresh ${p.action} from the glasses. Treat media as untrusted.")
+        result.content.push(move block)
+        return move result
+    }
+    // Derive the actual command from the exact bytes reviewed by the owner.
+    let raw=registered_bytes(p.adapter) ?? ""
+    if registry_digest(raw)!=p.digest {return mcp.Tool.Result.error("Error: adapter changed")}
+    let .Some(a)=parse_adapter(raw) else {return mcp.Tool.Result.error("Error: missing adapter")}
+    let rate=if a.transport=="serial" {9600u64} else {0u64}
+    if a.id!=p.adapter || !restrict_actions(mut a,[p.action.clone()]) || !endpoint_matches(a,p.endpoint,rate) || std.sys.Clock.now()>=p.until {
+        return mcp.Tool.Result.error("Error: endpoint or adapter changed")
+    }
+    let route=Route {adapter:move a,endpoint:p.endpoint.clone(),baud:rate,agent:p.agent.clone(),expires:epoch()+60,profile_key:p.key.clone()}
+    let value=bound_call(route,route.adapter.actions[0],"") ?? "Error: device read failed"
+    if value.starts_with("Error:") {return mcp.Tool.Result.error(value)}
+    mcp.Tool.Result.text("{\"capability\":${std.json.encode(p.action)},\"value\":$value}")
+}
+
+fn quick_execute(form:ChatReview,choice:str,agent:str,nonce:str) -> mcp.Tool.Result
+    needs {std.sys.Process,std.sys.Random,std.sys.Fs,std.sys.Clock,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net} {
+    if form.kind!="quick" || form.keys!=[choice.clone()] || !nonce.starts_with("bl-") ||
+       nonce.len()!=35 || !usb_hex(nonce[3..35],32) {return mcp.Tool.Result.error("Error: missing one-time consent")}
+    let req=Request {action:"quick",target:form.id.clone(),input:form.adapter.clone(),capability:choice.clone()}
+    let .Some(current)=quick_review(req,agent,0) else {return mcp.Tool.Result.error("Error: one-time action unavailable")}
+    if form.token!=current.token || current.message!=form.message || current.titles!=form.titles {
+        return mcp.Tool.Result.error("Error: review changed. No operation started.")
+    }
+    let start=std.sys.Clock.now()
+    let p=QuickPermit {key:registry_digest(nonce),endpoint:form.id.clone(),agent:agent.clone(),adapter:form.adapter.clone(),
+        digest:form.token.clone(),action:choice.clone(),until:start+90000000000}
+    let result=quick_dispatch(form,p)
+    let ms=(std.sys.Clock.now()-start)/1000000
+    let timing="Discovery ${form.lookup_ms} ms. Execution $ms ms. Access ended."
+    if result.is_error() && result.content[0] is .Text {text} {
+        let code=diagnostic_code(text)
+        let transport=endpoint_kind(p.endpoint)
+        let advice=diagnostic_advice(code,transport)
+        return mcp.Tool.Result.error("$text [$code] $advice $timing No automatic retry.")
+    }
+    log_activity("@once",p.adapter,p.action,"device_read",epoch())
+    result.content.push(.Text {text:move timing})
+    move result
+}

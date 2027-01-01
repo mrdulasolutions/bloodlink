@@ -16,6 +16,12 @@ fn diagnostic_code(error: str) -> str {
     if error.contains("Power off") || error.contains("power off") {return "stop_unconfirmed"}
     if error.contains("LC3 decoding failed") {return "audio_decode"}
     if error.contains("stream receiver incomplete") {return "stream_receiver"}
+    if error.starts_with("Error: stream failed (") {
+        for key in ["wifi","permission","busy","battery","thermal","encryption","unsupported","camera","connection",
+                    "device_error","out_of_order","unknown_status","write_ack","early_stop","startup_timeout"] {
+            if error.starts_with("Error: stream failed ($key)") {return "stream_$key"}
+        }
+    }
     if error.contains("stream failed") || error.contains("stream interrupted") {return "stream_ended"}
     if error.contains("stream control frame") {return "stream_setup"}
     if error.contains("already used") {return "spent"}
@@ -83,6 +89,17 @@ priv fn diagnostic_advice(code: str,transport: str) -> str {
     if code=="transfer_error_marker" {return "The control frames mention a transfer failure or timeout. Check the documented transport limits and file receiver. This does not establish whether the shutter fired."}
     if code=="transfer_announced" {return "An announcement marker was received without a complete file. Check subscribed channels, expected packet count and the BLE payload limit against the negotiated transfer size."}
     if code=="reply" {return "A previous operation returned a result. Verify the outcome with the owner. No new hardware check was performed."}
+    if code=="stream_wifi" {return "The glasses reported a Wi-Fi failure. Check the glasses network connection."}
+    if code=="stream_permission" || code=="stream_camera" {return "Check camera and microphone permissions and the camera service on the glasses."}
+    if code=="stream_busy" {return "End any other camera or stream session first."}
+    if code=="stream_battery" || code=="stream_thermal" {return "Check the glasses battery and temperature before another use."}
+    if code=="stream_encryption" || code=="stream_unsupported" {return "Check firmware support for encrypted SRT. Keep encryption on."}
+    if code=="stream_connection" {return "Check local UDP reachability to the Mac, Wi-Fi isolation and the receiver."}
+    if code=="stream_write_ack" {return "A Bluetooth write was not acknowledged. Check the control channel and do not replay the start."}
+    if code=="stream_startup_timeout" || code=="stream_unknown_status" || code=="stream_out_of_order" {
+        return "Check the startup sequence and status parser against this firmware. No successful stream was verified."
+    }
+    if code=="stream_early_stop" || code=="stream_device_error" {return "The glasses ended the session. Check firmware, camera availability and receiver compatibility."}
     if code=="stream_receiver" {return "The glasses reported stop but the Mac could not verify both tracks. Run the local encrypted synthetic test and check the Wi-Fi path, firewall and device SRT support before requesting new permission."}
     if code=="stream_setup" {return "No start sent. Check the local Bluetooth write capacity and the length of the non-secret receiver address."}
     if code=="stream_ended" {return "Stop confirmed. Check glasses Wi-Fi and both tracks on the selected SRT or RTMPS receiver. Do not disclose private receiver details."}
