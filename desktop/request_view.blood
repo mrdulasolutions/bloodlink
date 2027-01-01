@@ -161,7 +161,7 @@ fn action_review(pane: RequestPane, review: AccessReview, mut v: ui.View<Msg>) {
         if !review.intent.is_empty() {
             v.text_box("intent","Goal · ${review.intent}",.Fill,.Hug,face(mut v,TEXT,14.0,ui.FACE_SEMIBOLD))
         }
-        caption(mut v,"safety",if samples {"Each selected sensor can run once in the next hour while the task is active. Review where the files will go before allowing access."} else {"Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation."})
+        caption(mut v,"safety",if samples {"Each action runs once. Streaming requires a second decision in a trusted chat. The receiver may record or publish video and sound."} else {"Check the endpoint and each command. The agent may repeat an allowed action until expiry or revocation."})
         mono(mut v,"adapter","${review.full_manifest.name}   ·   ${review.full_manifest.version}   ·   ${req.source}")
         if req.source != "installed" { caption(mut v,"install","Approval installs this adapter in your workspace.") }
         if review.full_manifest.transport=="serial" {

@@ -1,0 +1,105 @@
+namespace bloodlink
+
+test "receiver uses a private IPv4 interface and one-time local SRT settings only" {
+    let key="00112233445566778899aabbccddeeff"
+    for ip in ["10.1.2.3","172.16.0.1","172.31.255.1","192.168.1.2"] {
+        assert private_v4(ip)
+        assert local_sender("srt://$ip:49152?passphrase=$key")
+        assert !av_url("srt://$ip:49152?passphrase=$key")
+    }
+    for ip in ["127.0.0.1","0.0.0.0","172.32.0.1","10.0.00.1","10.256.0.1","10..1.1","192.0.2.1","example.org","10.0.0.1/"] {
+        assert !private_v4(ip)
+        assert !local_sender("srt://$ip:55000?passphrase=$key")
+    }
+    assert !local_sender("srt://10.0.0.1:65536?passphrase=$key")
+    assert !local_sender("srt://10.0.0.1:50001?passphrase=$key&mode=listener")
+    assert !local_sender("srt://10.0.0.1:50001")
+    assert !local_sender("srt://10.0.0.1:21?passphrase=$key")
+    assert diagnostic_code("Error: stream receiver incomplete")=="stream_receiver"
+}
+
+test "a photo goal leads to the public media adapter without inheriting grants" {
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        std.sys.Fs.make_dir_all("catalog")?
+        let raw=r#"{"schema":2,"id":"mentra-live","version":"0.3.0","name":"Mentra Live","transport":"ble","actions":[{"id":"device.inspect","op":"ble.inspect","value":""}]}"#
+        std.sys.write_text("catalog/mentra-live.json",raw)?
+        std.sys.write_text("catalog/mentra-live-sample.json",SAMPLE_MANIFEST)?
+        assert !rebuild_index("catalog")?.starts_with("Error:")
+        let addr=if std.os.target() is .MacOs {"ble:00000000-1212-3434-5656-000000000000"} else {"AA:BB:CC:00:01:02"}
+        let start=Request {action:"investigate",input:"mentra-live",target:addr.clone()}
+        let id=study_id(start_study(start,"pilot")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let .Some(s)=active_study(id,"pilot") else {assert false;return}
+        s.completed=true
+        s.inspected=true
+        save_study(id,s)?
+        let goal=Request {action:"goal",target:id.clone(),input:"Show me the workspace",capability:"camera.capture"}
+        let plan=test_goal(investigation_call(goal,"pilot")?)?
+        if !(std.os.target() is .MacOs) {
+            assert !plan.steps[0].candidates.contains("mentra-live-sample")
+            return
+        }
+        assert plan.stage=="resolve" && plan.steps[0].candidates==["mentra-live-sample"]
+        let change=Request {action:"use_adapter",target:id.clone(),input:"mentra-live-sample"}
+        let next=study_id(investigation_call(change,"pilot")?)?
+        let .Some(child)=active_study(next,"pilot") else {assert false;return}
+        assert !child.permitted && !child.completed && connections(OWNER)?=="[]"
+        let _=owner_study(["permit",next.clone()])?
+        let _=investigation_call(Request {action:"probe",target:next.clone()},"pilot")?
+        let ask=Request {action:"request_access",target:next,input:"mentra-live-sample",capability:"camera.capture"}
+        let rid=proposal_id(request_access_as(ask,"pilot")?)?
+        let _=owner_request(["allow",rid,"glass","--only","camera.capture"])?
+        let req=Request {action:"observe",target:"@glass",capability:"camera.capture"}
+        let .Some(form)=observe_review(req,"pilot") else {assert false;return}
+        assert form.message.contains("retain") && form.message.contains("photo")
+        assert observe_review(req,"other").is_none()
+        let line=r#"{"jsonrpc":"2.0","id":"test","result":{"action":"accept","content":{"a0":true}}}"#
+        assert chat_selection(form,line,"test")?=="camera.capture"
+        assert chat_selection(form,line.replace("true","false"),"test")?==""
+        assert chat_selection(form,line.replace("accept","cancel"),"test")?==""
+        for unsupported in ["microphone.sample","camera.capture,microphone.sample","av.stream","camera.capture,camera.capture"] {
+            req.capability=unsupported.clone()
+            assert observe_review(req,"pilot").is_none()
+        }
+        req.capability="camera.capture"
+        req.input="sample.jpg"
+        assert observe_review(req,"pilot").is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(3601))
+        assert !observe_current(form,"pilot")
+        assert !std.sys.Fs.exists(".local/samples")?
+    }
+}
+
+test "only fresh immutable samples from the requested grant become MCP media" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let key=registry_digest("sample test")
+        let dir=".local/samples/$key-camera.capture"
+        std.sys.Fs.make_dir_all(dir)?
+        let path="$dir/sample.jpg"
+        let digest=registry_digest("fixture")
+        let receipt="{\"value\":{\"local_file\":\"$path\",\"format\":\"jpg\",\"sha256\":\"$digest\"}}"
+        std.sys.write_text(path,"fixture")?
+        assert observed_sample(key,"camera.capture",receipt).is_some()
+        assert observed_sample(key,"microphone.sample",receipt).is_none()
+        assert observed_sample(key,"camera.capture",receipt.replace(path,"other.jpg")).is_none()
+        assert observed_sample(registry_digest("other"),"camera.capture",receipt).is_none()
+        std.sys.write_text(path,"changed")?
+        assert observed_sample(key,"camera.capture",receipt).is_none()
+        std.sys.Fs.remove(path)?
+        std.sys.write_text("other","fixture")?
+        std.sys.Fs.symlink("../../../../other",path)?
+        assert observed_sample(key,"camera.capture",receipt).is_none()
+    }
+}
+
+test "media demo sends native MCP attachments without a local device" {
+    provide {std.sys.Host,MacBle} {
+        let result=media_demo()
+        assert !result.is_error() && result.content.len()>=2
+        assert result.content[1] is .Image {data_base64,mime_type} && mime_type=="image/jpeg" && data_base64.starts_with("/9j/")
+        if std.os.target() is .MacOs {
+            assert result.content.len()==3
+            assert result.content[2] is .Audio {data_base64,mime_type} && mime_type=="audio/wav" && data_base64.starts_with("UklG")
+        }
+    }
+}

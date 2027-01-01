@@ -54,7 +54,7 @@ fn perform(req:Request)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.s
     perform_as(req,OWNER)?
 }
 
-fn perform_as(req:Request,agent:str)->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+fn perform_as(req:Request,agent:str,stream_key:str="",receiver:str="")->str needs {BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
     let cmd=req.action
     if cmd=="connections" { return connections(agent)? }
     if cmd=="session" { return protocol_session_as(req.target,req.input,agent) }
@@ -98,7 +98,8 @@ fn perform_as(req:Request,agent:str)->str needs {BlueBus, MacBle,SerialPort,std.
                 if cmd!="invoke" || !req.input.is_empty() || !req.expected.is_empty() {
                     return "Error: only a single invoke without input is supported for a media sample"
                 }
-                capture_sample(target,route,op)
+                if (!stream_key.is_empty() || op.op=="ble.av_once") && stream_key!=route.profile_key {return "Error: streaming requires an approved in-chat receiver"}
+                capture_sample(target,route,op,receiver)
             } else if named {bound_call(route,op,req.input)?} else {offline_call(op,req.input)}
             if value.starts_with("Error:") {
                 if named {return diagnostic_failure(route.profile_key,capability,value)}
@@ -118,7 +119,9 @@ fn perform_as(req:Request,agent:str)->str needs {BlueBus, MacBle,SerialPort,std.
             if named {
                 record_diagnostic(route.profile_key,capability,"ok")
                 log_activity(target,id,capability,proof,epoch())
-                if !route.investigation.is_empty() { note_success(route.profile_key,capability,proof) }
+                // A local AV session is successful only after validating
+                // BOTH tracks. Bluetooth status alone cannot establish that.
+                if !route.investigation.is_empty() && !local_sender(receiver) { note_success(route.profile_key,capability,proof) }
             }
             if cmd=="loop" || cmd=="verify" {
                 std.sys.Fs.make_dir_all(".local/profiles")?

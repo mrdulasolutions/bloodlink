@@ -1,0 +1,89 @@
+namespace bloodlink
+
+test "broadcast destination is explicit, limited and absent from the agent request" {
+    let url="rtmps://studio.example:443/live/glasses"
+    assert av_url(url)
+    for bad in ["","rtmp://studio.example/live","rtmps://user:pass@studio.example/live","rtmps://studio.example/live?key=token",
+        "rtmps://studio.example/live#publish","rtmps://studio.example/../live","rtmps://studio.example/%2e","rtmps://studio.example:80/live",
+        "rtmps://127.0.0.1/live","rtmps://studio.example/live\n","rtmps://studio.example/\0","rtmps://studio.example//live"] {
+        assert !av_url(bad)
+    }
+    let r=ChatReview {kind:"av",id:"@glass",token:"private",message:"Approve?",keys:["broadcast"],titles:["Start now"]}
+    let form=review_form(r,"test")
+    assert form.contains("receiver") && !form.contains("private")
+    let ok=r#"{"jsonrpc":"2.0","id":"test","result":{"action":"accept","content":{"a0":true,"receiver":"rtmps://studio.example:443/live/glasses"}}}"#
+    assert chat_selection(r,std.bytes.of_str(ok),"test")?==url
+    for bad in [ok.replace("true","false"),ok.replace("test","stale"),ok.replace("accept","decline"),
+       ok.replace("rtmps","rtmp"),ok.replace("true","1"),ok.replace("true","true,\"a0\":true"),
+       ok.replace("true","true,\"receiver\":\"rtmps://bad.example/foo\""),ok.replace("true","true,\"auto\":true")] {
+        assert (chat_selection(r,std.bytes.of_str(bad),"test") ?? "").is_empty() ||
+            (chat_selection(r,std.bytes.of_str(bad),"test") ?? "")=="!decline"
+    }
+}
+
+test "stream starts once and shutdown requires the matching stream ID" {
+    let url="rtmps://studio.example/live"
+    for le in [false,true] {
+        let start=av_command("start","demo",url,le)
+        let msg=std.json.Cursor.new(start.view_of()[5..start.len()-2]).field("C")?.as_str()?
+        let doc=std.json.Cursor.new(msg)
+        assert doc.field("streamUrl")?.as_str()?==url && doc.field("sound")?.as_bool()?
+        assert doc.field("captureAudio")?.as_bool()? && !doc.field("telemetry")?.as_bool()?
+        assert !msg.contains("led") && !msg.contains("authToken")
+        let keep=av_command("keep","demo","ack",le)
+        let stop=av_command("stop","demo","",le)
+        assert (std.text.from_utf8_slice(keep.view_of()[5..keep.len()-2]) ?? "").contains("keep_stream_alive")
+        assert !((std.text.from_utf8_slice(stop.view_of()[5..stop.len()-2]) ?? "").contains("start_stream"))
+        let text=r#"{"type":"stream_status","status":"streaming","streamId":"demo"}"#
+        let done=text.replace("streaming","stopped")
+        let buf=sample_command(text.replace("demo","previous"),le)
+        let a=sample_command("{\"C\":${std.json.encode(text)}}",le)
+        let b=sample_command(done,le)
+        let prior=buf.len()
+        buf.push_bytes(a.view_of())
+        let middle=buf.len()
+        buf.push_bytes(b.view_of())
+        for i in 0..buf.len() {
+            let state=AvState {}
+            let at=av_parse(mut state,buf.view_of()[0..i],"demo",0)
+            if i<=prior {assert !state.live}
+            assert state.live==(i>=middle) && !state.stopped
+            assert av_parse(mut state,buf.view_of(),"demo",at)==buf.len()
+            assert state.live && state.stopped && !state.failed
+        }
+        let state=AvState {}
+        av_event(mut state,std.bytes.of_str(text.replace("streaming","error")),"demo")
+        assert state.failed && !state.stopped
+        av_event(mut state,std.bytes.of_str(done),"wrong")
+        assert !state.stopped
+    }
+    assert diagnostic_code("Error: stream stop unconfirmed. Power off the glasses now.")=="stop_unconfirmed"
+}
+
+test "broadcast rejects agent supplied destinations, missing grants, reuse and revocation" {
+    if !(std.os.target() is .MacOs) {return}
+    provide {std.sys.MemFs,std.sys.Clock.Test,BlueBus,MacBle} {
+        let req=Request {action:"invoke",target:"@glass",capability:"av.stream"}
+        assert av_review(req,"pilot").is_none()
+        let adapter="mentra-live-sample"
+        let id=study_id(start_study(Request {action:"investigate",target:"ble:00000000-1212-3434-5656-000000000000",input:adapter.clone()},"pilot")?)?
+        let _=owner_study(["permit",id.clone()])?
+        let _=investigation_call(Request {action:"probe",target:id.clone()},"pilot")?
+        let _=investigation_call(Request {action:"goal",target:id.clone(),input:"Send both tracks to my studio",capability:"av.stream"},"pilot")?
+        let rid=proposal_id(request_access_as(Request {action:"request_access",target:id.clone(),input:adapter.clone(),capability:"av.stream"},"pilot")?)?
+        assert owner_request(["review",rid.clone()])?.contains("RTMPS")
+        let _=owner_request(["allow",rid,"glass","--only","av.stream"])?
+        let .Some(form)=av_review(req,"pilot") else {assert false;return}
+        assert form.message.contains("30 seconds") && av_review(req,"other").is_none()
+        req.input="rtmps://agent.example/live"
+        assert av_review(req,"pilot").is_none()
+        req.input=""
+        let .Some(route)=resolve_connection("@glass")? else {assert false;return}
+        assert capture_sample("@glass",route,route.adapter.actions[0]).starts_with("Error:")
+        let .Some(s)=active_study(id,"pilot") else {assert false;return}
+        let g=SampleGrant {target:"@glass",key:form.token.clone(),action:"av.stream",goal:goal_binding(s),dir:".local/test"}
+        assert sample_claim(g) && !sample_claim(g) && av_review(req,"pilot").is_none()
+        let _=revoke_connection("@glass")?
+        assert !sample_valid(g)
+    }
+}

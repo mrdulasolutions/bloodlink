@@ -29,8 +29,8 @@ fn chat_reply(mut session: mcp.Session,id: mcp.CallId,result: str) {
     let _=session.reply_tool(id,move out)
 }
 
-fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str)
-    needs {std.sys.Stdio,std.sys.Random,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
+fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str,more_input:bool=false)
+    needs {std.sys.Stdio,std.sys.Random,std.sys.Process,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
     fails {std.sys.IoError} {
     if state.waiting is .Some(w) && epoch()>=w.expires {
         chat_reply(mut session,w.call,"Error: chat review expired. No decision recorded.")
@@ -43,7 +43,21 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
             let .Ok(id)=try doc.field("id") else {return}
             if (id.as_str() ?? "")!=w.nonce {return}
             let choice=chat_selection(w.review,line,w.nonce) ?? ""
-            let result=if choice.is_empty() && (w.review.kind=="access" || w.review.kind=="permit") {
+            if w.review.kind=="observe" {
+                let response=if choice.is_empty() || choice=="!decline" || more_input {
+                    mcp.Tool.Result.error("Error: observation declined or interrupted. No media sent.")
+                } else {observe_result(w.review,choice,agent)}
+                let _=session.reply_tool(w.call,move response)
+                state.waiting=.None
+                return
+            }
+            let result=if w.review.kind=="av" {
+                if !av_url(choice) || more_input {"Error: broadcast cancelled or invalid receiver. No start sent."}
+                else {
+                    let req=Request {action:"invoke",target:w.review.id.clone(),capability:"av.stream"}
+                    perform_as(req,agent,w.review.token,choice) ?? "Error: could not complete stream. Verify the glasses stopped."
+                }
+            } else if choice.is_empty() && (w.review.kind=="access" || w.review.kind=="permit") {
                 let field=if w.review.kind=="access" {"request_id"} else {"investigation_id"}
                 "{\"stage\":\"pending\",\"$field\":\"${w.review.id}\",\"next\":\"No decision recorded. Wait for the owner before requesting review again.\"}"
             } else {answer_review(w.review,agent,choice) ?? "Error: review could not be completed"}
@@ -67,10 +81,17 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
                 chat_reply(mut session,call.id,"Error: invalid BloodLink arguments")
                 return
             }
+            if args.action=="media_demo" {
+                let _=session.reply_tool(call.id,media_demo())
+                return
+            }
+            let observe=args.action=="observe"
+            let broadcast=args.action=="invoke" && args.capability=="av.stream" && connection_name(args.target) &&
+                (resolve_connection(args.target) ?? .None) is .Some(link) && link.agent==agent && link.adapter.id=="mentra-live-sample"
             let revisit=args.action=="request_review"
             let ask=args.action=="investigate" || args.action=="request_access" ||
                     args.action=="use_adapter" || args.action=="use_bridge"
-            if (ask || revisit) && state.waiting.is_some() {
+            if (ask || revisit || broadcast || observe) && state.waiting.is_some() {
                 chat_reply(mut session,call.id,"Error: finish the open chat decision first")
                 return
             }
@@ -78,19 +99,22 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
                 chat_reply(mut session,call.id,"Error: supply only the ID or alias for review")
                 return
             }
-            let result=if revisit {"Error: no matching review or this client cannot display permission forms"}
+            let result=if observe {"Error: observe needs trusted chat forms and a fresh media grant. Specify only @alias and the granted capability."}
+                else if broadcast {"Error: use a trusted chat host with forms and an av.stream grant. Supply no arguments."}
+                else if revisit {"Error: no matching review or this client cannot display permission forms"}
                 else {execute_as(args,agent)}
-            if state.forms && (revisit || (ask && !result.starts_with("Error:"))) {
+            if state.forms && (observe || broadcast || revisit || (ask && !result.starts_with("Error:"))) {
                 let field=if args.action=="request_access" {"request_id"} else {"investigation_id"}
                 let id=if revisit {args.target.clone()} else {std.json.Cursor.new(result).str_or(field,"") ?? ""}
-                if (chat_review(id,agent) ?? .None) is .Some(r) {
+                let review=if observe {observe_review(args,agent)} else if broadcast {av_review(args,agent)} else {chat_review(id,agent) ?? .None}
+                if review is .Some(r) {
                     let bytes=std.sys.Random.bytes(16) ?? []
                     if bytes.len()==16 {
                         let nonce="bl-${std.enc.hex_str(bytes.view_of())}"
                         let form=review_form(r,nonce)
                         if form.len()<=session.max_message_bytes() {
                             std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(form))?
-                            state.waiting=.Some(OpenReview {call:call.id,nonce:move nonce,review:move r,expires:epoch()+900})
+                            state.waiting=.Some(OpenReview {call:call.id,nonce:move nonce,review:move r,expires:epoch()+if broadcast || observe {120} else {900}})
                             return
                         }
                     }
@@ -106,7 +130,7 @@ fn chat_line(mut session: mcp.Session,mut state: ChatState,line: [u8],agent: str
 // line framing, session lifecycle, cancellation and output queue, intercepting
 // only responses to our own outstanding server request.
 fn chat_run(mut session: mcp.Session,agent: str) -> u8
-    needs {std.sys.Stdio,std.sys.Random,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
+    needs {std.sys.Stdio,std.sys.Random,std.sys.Process,BlueBus,MacBle,SerialPort,std.os.Libc,std.sys.Net,std.sys.Fs,std.sys.Clock,http.Client}
     fails {std.sys.IoError,mcp.Error,mcp.stdio.Error} {
     let runner=mcp.stdio.Runner.new()
     let framer=mcp.LineFramer.new(session.max_message_bytes())?
@@ -121,7 +145,7 @@ fn chat_run(mut session: mcp.Session,agent: str) -> u8
             match framer.feed(buf.view_range(offset,buf.len()),mut line) {
                 .Line(n) => {
                     offset+=n
-                    chat_line(mut session,mut state,line.view_of(),agent)?
+                    chat_line(mut session,mut state,line.view_of(),agent,offset<buf.len())?
                 }
                 .TooLong(n) => {offset+=n;session.reject_oversized()}
                 .NeedMore => {break}

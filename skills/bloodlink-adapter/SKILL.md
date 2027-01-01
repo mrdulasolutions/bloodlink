@@ -23,6 +23,17 @@ After inspection, explain what actually responded. Ask the returned `question` i
 
 See the [task and contribution guide](../../docs/goals.md).
 
+## Try the Mentra Live reference package
+
+Start with `media_demo`. It returns a generated test image and, on macOS, a tone. Report what the host can actually read. If it drops a required attachment, explain the limitation and keep that sensor off. Use [the reference package](https://github.com/mrdulasolutions/bloodlink-registry/tree/main/packages/mentra-live-sample) to rehearse offline.
+
+After a `mentra-live` inspection, ask what the owner wants. Select only `camera.capture`, `microphone.sample`, both of these for sequential samples, or `av.stream` for a timed session using both sensors. Set the goal, switch with `use_adapter` to `mentra-live-sample`, request fresh inspection approval, run `probe` and request the exact action subset.
+
+- To show the agent media, call `observe` with only the approved alias and chosen capability IDs. A fresh form asks to capture and share with the named agent. Mention that the provider can process or retain the response. Combined Bluetooth input uses `camera.capture,microphone.sample` in that order.
+- For `observe` with `av.stream` verify the Mac has `ffmpeg-full`, an idle camera and shared Wi-Fi. Rehearse with `./bloodlink media-test`. One encrypted SRT session sends up to six selected frames and audio **after** stop. Explain the delay and avoid claiming constant awareness.
+- For local-only photo or WAV use `invoke`. For a separate external broadcast `invoke` with `av.stream` asks the owner for a non-secret RTMPS address and returns status only. Never include an address or credentials in tool arguments.
+- Cancel the tool to request early stop. The Mac requests stop within 30 seconds. If shutdown is uncertain tell the owner to power off the glasses now. Never replay automatically. Verify received media before asking the owner to confirm.
+
 ## Work through MCP without shell access
 
 - Use a separate `mcp --agent LABEL --chat` with a trusted form-capable host for each development client. Begin with local matching. Use `add` or `research` for optional GitHub lookups. Never send private selectors, raw advertisements or an entire conversation to search engines.

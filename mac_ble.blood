@@ -4,6 +4,12 @@ namespace bloodlink
 // a delegate and its retained objects. No cross-device or process-global state.
 // Each objc_msgSend binding uses the concrete Darwin ABI of the selector.
 extern service MacBle {
+    fn chat_pending(mut item: AvPoll, count: u32, timeout: i32) -> i32 = "poll"
+    fn allocate(n: u64,width: u64) -> u64 = "calloc"
+    fn release_memory(p: u64) = "free"
+    fn decoder_size(dt: i32,rate: i32) -> u32 = "lc3_decoder_size"
+    fn decoder(dt: i32,rate: i32,output: i32,storage: u64) -> u64 = "lc3_setup_decoder"
+    fn decode_frame(handle: u64,@ptr input: [u8],n: i32,format: i32,@ptr mut pcm: [u8],stride: i32) -> i32 = "lc3_decode"
     fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
     fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn alloc_class(base: u64, name: std.ffi.CStr, tail: u64) -> u64 = "objc_allocateClassPair"

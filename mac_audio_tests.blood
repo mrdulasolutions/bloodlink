@@ -1,0 +1,28 @@
+namespace bloodlink
+
+test "LC3 reference tone becomes a 40 ms mono 16 kHz PCM WAV in memory" {
+    if !(std.os.target() is .MacOs) {return}
+    provide {MacBle} {
+        // First four frames of a generated 440 Hz sine, encoded with
+        // liblc3 1.1.3 elc3 -b 32000. No microphone was used.
+        let frames=std.bytes.Bytes.new()
+        frames.push_hex_decoded("a7c9fdac49865786e2e81342510025e26d05206c4a5aa9f86344f90d299403219d39cb3d88af623fa92e81228f81a94c48d27d2f8e68f932a5ad18cf89e742dfc8876f26bd39c0b1a17ab7a041af3821d3136901ead1b20f6a0fa4082aa6d17fea21c3e2c0d00854037aadefcf2dfcb1a637fc3d01af3c217e1400c1b99e9b6c5770586084a45acca9fd0fcefe6e25881a8307e0412eceb1a37eb2dd41af4421")?
+        let .Some(w)=sample_wav(frames.view_of()) else {assert false;return}
+        assert w.len()==1324 && w.view_of()[0..4].eq("RIFF") && w.view_of()[8..16].eq("WAVEfmt ")
+        assert w.byte(22)==1 && w.byte(24)==128 && w.byte(25)==62 && w.byte(34)==16
+        assert w.view_of()[36..40].eq("data") && w.byte(40)==0 && w.byte(41)==5
+        let changes=0u64
+        for i in 1..640 {
+            if (w.byte(45+2*i)&128)!=(w.byte(43+2*i)&128) {changes+=1}
+        }
+        assert changes>=28 && changes<=50
+        assert sample_wav(frames.view_of()[0..0]).is_none()
+        assert sample_wav(frames.view_of()[0..159]).is_none()
+        let oversized=std.bytes.Bytes.new()
+        oversized.resize(20040,0)
+        assert sample_wav(oversized.view_of()).is_none()
+        let bad=std.bytes.Bytes.new()
+        bad.resize(40,255)
+        assert sample_wav(bad.view_of()).is_none()
+    }
+}

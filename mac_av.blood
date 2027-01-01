@@ -1,0 +1,168 @@
+namespace bloodlink
+
+// This endpoint is supplied by the owner in a fresh host form, never by an
+// adapter or tool argument. Keep it out of every stored grant and diagnostic.
+// RTMPS with a DNS host and a simple path only. No query or credential fields.
+fn av_url(url: str) -> bool {
+    if !url.starts_with("rtmps://") || url.len()<12 || url.len()>140 {return false}
+    let parts=url[8..url.len()].clone().split("/")
+    if parts.len()<2 || parts.len()>5 {return false}
+    let host=parts[0].split(":")
+    if host.len()>2 || (host.len()==2 && host[1]!="443" && host[1]!="1936") {return false}
+    let labels=host[0].split(".")
+    if labels.len()<2 {return false}
+    for label in labels {
+        if label.is_empty() || label.len()>63 || label.starts_with("-") || label.ends_with("-") {return false}
+        for c in label.chars() {
+            if !(c>=97 && c<=122) && !(c>=48 && c<=57) && c!=45 {return false}
+        }
+    }
+    let tld=labels[labels.len()-1]
+    if tld.len()<2 {return false}
+    for c in tld.chars() {if c<97 || c>122 {return false}}
+    for i in 1..parts.len() {
+        if !registry_identifier(parts[i],false) {return false}
+    }
+    true
+}
+
+fn av_review(req: Request,agent: str) -> Option<ChatReview> needs {std.sys.Clock,std.sys.Fs} {
+    if req.action!="invoke" || req.capability!="av.stream" || !req.input.is_empty() ||
+        !req.expected.is_empty() || !valid_adapter_id(agent) {return .None}
+    let .Some(link)=resolve_connection(req.target) ?? .None else {return .None}
+    if link.agent!=agent || link.adapter.id!="mentra-live-sample" ||
+       sdk_find(link.adapter,"av.stream")==link.adapter.actions.len() {return .None}
+    let claim=".local/sample-claims/${link.profile_key}-av.stream"
+    if std.sys.Fs.exists(claim) ?? true {return .None}
+    .Some(ChatReview {kind:"av",id:req.target.clone(),token:link.profile_key.clone(),
+        message:"Start the camera AND microphone now on ${req.target} for $agent? Enter only your own non-secret RTMPS address. The glasses send both tracks directly over Wi-Fi. The receiver may record or publish them. This can interrupt an existing stream. BloodLink requests stop within 30 seconds. Cancel this tool to stop early. If the light stays on, power off the glasses.",
+        keys:["broadcast"],titles:["I control this receiver and approve one live broadcast with sound"]})
+}
+
+@repr(C)
+struct AvPoll {fd:i32,events:i16,revents:i16}
+
+// Return control to the MCP loop on ANY new input (including cancellation),
+// hangup or error. Never consume a byte from the agent's next message.
+priv fn av_interrupted() -> bool needs {MacBle} {
+    let item=AvPoll {fd:0,events:1,revents:0}
+    MacBle.chat_pending(mut item,1,0)!=0
+}
+
+fn av_command(kind:str,id:str,url:str,little:bool) -> std.bytes.Bytes {
+    let msg=if kind=="start" {
+        "{\"type\":\"start_stream\",\"streamUrl\":${std.json.encode(url)},\"streamId\":\"$id\",\"sound\":true,\"captureAudio\":true,\"telemetry\":false}"
+    } else if kind=="keep" {
+        "{\"type\":\"keep_stream_alive\",\"streamId\":\"$id\",\"ackId\":\"$url\"}"
+    } else {"{\"type\":\"stop_stream\"}"}
+    let wake=if kind=="keep" {""} else {",\"W\":1"}
+    sample_command("{\"C\":${std.json.encode(msg)}$wake}",little)
+}
+
+// Consume complete K900 control messages once. Retain a partial tail in
+// CoreBluetooth's bounded data buffer. Never echo untrusted control bodies.
+fn av_parse(mut state: AvState,raw:[u8],id:str,at:u64) -> u64 {
+    let i=at
+    while i+7<=raw.len() {
+        if raw[i]!=35 || raw[i+1]!=35 || raw[i+2]!=48 {i+=1; continue}
+        let a=raw[i+3].to_u64()
+        let b=raw[i+4].to_u64()
+        let found=false
+        let partial=false
+        for n in [a*256+b,b*256+a] {
+            if n>8192 {continue}
+            let end=i+5+n
+            if end+2>raw.len() {partial=true;continue}
+            if raw[end]!=36 || raw[end+1]!=36 {continue}
+            av_event(mut state,raw[i+5..end],id)
+            found=true
+            i=end+2
+            break
+        }
+        if !found {
+            if partial {break}
+            i+=1
+        }
+    }
+    i
+}
+
+struct AvControl {
+    state: AvState
+    offset: u64 = 0
+    length: u64 = 0
+    acks: Vec<u64> = []
+}
+
+priv fn av_receive(obj:u64,peer:u64,tx:u64,buf:u64,id:str,little:bool,mut c:AvControl,ack:bool)
+    needs {MacBle,std.sys.Clock} {
+    let n=mac_get(buf,c"length")
+    if n==c.length {return}
+    c.length=n
+    let raw=sample_raw(buf)
+    c.offset=av_parse(mut c.state,raw.view_of(),id,c.offset)
+    if !ack || c.state.failed || c.state.stopped {return}
+    for mid in sample_photo_acks(raw.view_of()) {
+        if c.acks.contains(mid) {continue}
+        if !sample_app_ack(obj,peer,tx,little,mid) {c.state.failed=true;return}
+        c.acks.push(mid)
+        // Avoid waiting through several sequential writes during shutdown.
+        break
+    }
+}
+
+fn mac_av_session(obj:u64,peer:u64,tx:u64,little:bool,g:SampleGrant) -> str
+    needs {MacBle,std.sys.Clock,std.sys.Fs} {
+    if g.action!="av.stream" || (!av_url(g.receiver) && !local_sender(g.receiver)) || av_interrupted() {return "Error: no active stream decision"}
+    let id="bl-${g.key[0..16]}"
+    let start=av_command("start",id,g.receiver,little)
+    if start.len()>MacBle.one(peer,MacBle.sel(c"maximumWriteValueLengthForType:"),0) {
+        return "Error: stream control frame exceeds Bluetooth write capacity. No start sent."
+    }
+    let buf=mac_get(MacBle.cls(c"NSMutableData"),c"data")
+    MacBle.put(obj,MacBle.sel(c"blData"),buf,1)
+    if !sample_claim(g) {return "Error: stream already used or permission changed"}
+    let ctrl=AvControl {state:AvState {}}
+    let begin=std.sys.Clock.now()
+    if !sample_send(obj,peer,tx,start.view_of()) {return "Error: stream start unavailable"}
+    // Every exit after start goes through shutdown, even when its write ACK
+    // never arrives. Leave time for an outstanding Bluetooth acknowledgement.
+    let ok=sample_ack(obj,tx)
+    let keep=begin+5000000000
+    let cancelled=false
+    while ok && mac_get(peer,c"state")==2 && std.sys.Clock.now()<begin+27700000000 {
+        if av_interrupted() || !sample_valid(g) {cancelled=true;break}
+        mac_tick()
+        av_receive(obj,peer,tx,buf,id,little,mut ctrl,true)
+        if ctrl.state.stopped || ctrl.state.failed {break}
+        let now=std.sys.Clock.now()
+        if !ctrl.state.live && now>=begin+12000000000 {break}
+        if now>=keep && now<begin+27700000000 {
+            let ping=av_command("keep",id,"k$now",little)
+            ok=sample_send(obj,peer,tx,ping.view_of()) && sample_ack(obj,tx)
+            keep=now+5000000000
+        }
+    }
+    let live=ctrl.state.live
+    let early=ctrl.state.stopped
+    if !early {
+        // Reserve space for a terminal event even after heavy control traffic.
+        if ctrl.length>49152 {
+            let _=MacBle.one(buf,MacBle.sel(c"setLength:"),0)
+            ctrl.offset=0
+            ctrl.length=0
+        }
+        let off=av_command("stop",id,"",little)
+        if sample_send(obj,peer,tx,off.view_of()) {let _=sample_ack(obj,tx)}
+        let deadline=std.sys.Clock.now()+6000000000
+        while !ctrl.state.stopped && std.sys.Clock.now()<deadline && mac_get(peer,c"state")==2 {
+            mac_tick()
+            av_receive(obj,peer,tx,buf,id,little,mut ctrl,false)
+        }
+    }
+    if !ctrl.state.stopped {return "Error: stream stop unconfirmed. Power off the glasses now."}
+    if cancelled || !sample_valid(g) {return "Error: stream interrupted and stopped"}
+    if !ok || !live || early || ctrl.state.failed {return "Error: stream failed or ended early. Glasses confirmed stop."}
+    let protocol=if av_url(g.receiver) {"rtmps"} else {"srt"}
+    "{\"streaming\":true,\"stopped\":true,\"protocol\":\"$protocol\",\"receiver_verified\":false,\"single_use\":true}"
+}

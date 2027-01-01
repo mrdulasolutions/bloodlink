@@ -1,0 +1,76 @@
+// Stage a clean Git revision plus the three tested Mac executables. Never
+// archive a working directory, a local grant database, or a signing secret.
+namespace distribute
+
+struct Failure { message: str }
+
+fn run(exe:str,args:Vec<str>) -> str needs {std.sys.Process} fails {std.sys.IoError,Failure} {
+    let cmd=std.sys.command(exe)
+    cmd.args=args.clone()
+    cmd.timeout_ns=3600000000000
+    let out=std.sys.Process.run_status(cmd)?
+    if out.status!=(.Code {code:0}) {fail Failure {message:"$exe failed. ${out.stderr}"}}
+    out.stdout.trim()
+}
+
+fn sign(target:str,identity:str,app:bool) needs {std.sys.Process} fails {std.sys.IoError,Failure} {
+    let args: Vec<str> = ["--force","--sign",identity.clone(),"--timestamp"]
+    if app {args.push("--options");args.push("runtime")}
+    args.push(target.clone())
+    let _=run("/usr/bin/codesign",args)?
+    let _=run("/usr/bin/codesign",["--verify","--strict","--verbose=2",target.clone()])?
+}
+
+// Use a fresh filename even for repeated builds. A signature alone never
+// produces the notarized filename.
+pub fn main() -> u8 fails {std.sys.IoError,Failure} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        let submit=args.len()==2 && args[0]=="notarize" && !args[1].trim().is_empty()
+        if !(std.os.target() is .MacOs) || (!submit && args!=["sign"]) {
+            std.sys.Stdio.eprintln("Use blood run tools/distribute.blood -- sign or -- notarize KEYCHAIN_PROFILE on macOS.")
+            return 2
+        }
+        if !run("/usr/bin/git",["status","--porcelain"])?.is_empty() {fail Failure {message:"Commit or set aside workspace changes before packaging."}}
+        let id=run("/usr/bin/git",["rev-parse","--short=12","HEAD"])?
+        let root="dist/mac-$id-${std.sys.Clock.now()}"
+        let stage="$root/payload/BloodLink"
+        std.sys.Fs.make_dir_all("dist")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        std.sys.Fs.create_dir_mode("$root/payload",448)?
+        std.sys.Fs.create_dir_mode(stage,448)?
+        let _=run("/usr/bin/git",["archive","--format=tar","-o","$root/source.tar","HEAD"])?
+        let _=run("/usr/bin/tar",["-xf","$root/source.tar","-C",stage.clone()])?
+        let identity="Developer ID Application"
+        let app="desktop/BloodLink.app"
+        let files: Vec<str> = ["bloodlink","lamp-simulator","$app/Contents/MacOS/BloodLink"]
+        for path in files {
+            let _=run("/usr/bin/ditto",[path.clone(),"$stage/$path"])?
+        }
+        let _=run("$stage/bloodlink",["--version"])?
+        sign("$stage/bloodlink",identity,true)?
+        sign("$stage/lamp-simulator",identity,true)?
+        sign("$stage/$app",identity,true)?
+        let image="$root/BloodLink-$id.dmg"
+        let _=run("/usr/bin/hdiutil",["create","-format","UDZO","-volname","BloodLink","-srcfolder","$root/payload",image.clone()])?
+        sign(image,identity,false)?
+        let _=run("/usr/bin/hdiutil",["verify",image.clone()])?
+        std.sys.Stdio.write_out("Verified Developer ID signatures. Signed image $image\n")?
+        if submit {
+            let response=run("/usr/bin/xcrun",["notarytool","submit",image.clone(),"--keychain-profile",args[1].clone(),"--wait","--output-format","json"])?
+            let doc=std.json.Cursor.new(response)
+            let request=doc.str_or("id","unknown") ?? "unknown"
+            if (doc.str_or("status","") ?? "")!="Accepted" {
+                fail Failure {message:"Apple did not accept submission $request. Inspect notarytool log before distributing."}
+            }
+            let _=run("/usr/bin/xcrun",["stapler","staple",image.clone()])?
+            let _=run("/usr/bin/xcrun",["stapler","validate",image.clone()])?
+            let _=run("/usr/bin/codesign",["--verify","--strict",image.clone()])?
+            let _=run("/usr/sbin/spctl",["--assess","--type","open","--context","context:primary-signature",image.clone()])?
+            let final="$root/BloodLink-$id-notarized.dmg"
+            std.sys.Fs.rename(image,final)?
+            std.sys.Stdio.write_out("Apple accepted $request. Verified stapled image $final\n")?
+        }
+        0
+    }
+}

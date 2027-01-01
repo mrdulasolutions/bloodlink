@@ -192,14 +192,19 @@ test "AVIF transfer needs a valid brand and complete boxes and control metadata 
     assert summary.contains("transfer_failed") && !summary.contains(padding)
 }
 
-test "the built-in sample definition is excluded from catalog distribution and SDK validation" {
+test "only the exact media definition can be reviewed and verified from the catalog" {
     provide {std.sys.MemFs} {
         assert parse_adapter(SAMPLE_MANIFEST).is_some()
         std.sys.Fs.make_dir_all("catalog")?
         let path="catalog/mentra-live-sample.json"
         std.sys.write_text(path,SAMPLE_MANIFEST)?
+        assert !rebuild_index("catalog")?.starts_with("Error:")
+        assert !sdk(["check",path.clone()]).starts_with("Error:")
+        if std.os.target() is .MacOs {
+            assert !install_definition(SAMPLE_MANIFEST,"")?.starts_with("Error:")
+            assert !registry_command(["verify","mentra-live-sample"])?.starts_with("Error:")
+        } else {assert load_adapter("mentra-live-sample")?.is_none()}
+        std.sys.write_text(path,SAMPLE_MANIFEST.replace("1.0.0","1.0.1"))?
         assert rebuild_index("catalog")?.starts_with("Error:")
-        assert install_definition(SAMPLE_MANIFEST,"")?.starts_with("Error:")
-        assert sdk(["check",path]).starts_with("Error:")
     }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0
+
+- Bundle the public Mentra Live media 1.0.0 package, fixtures and a pinned registry snapshot. Replay the reference actions with `sdk test-file`.
+- Decode glasses LC3 in the Mac runtime and save a private PCM WAV. Use the pinned static library setup before building on macOS.
+- Return approved JPEG, AVIF and WAV content via MCP `observe`. Receive encrypted SRT locally with optional FFmpeg, validate both tracks and return selected frames and audio after stopping. Test with `media_demo` and `./bloodlink media-test`.
+- Add a separately granted, one-use RTMPS broadcast with a trusted destination form, a stop deadline and matching device status checks. Receiver delivery and live shutdown still require physical verification.
+
 ## 0.8.0 preview
 
 - Review inspections, choose individual permissions, confirm outcomes and revoke access in chat with a trusted MCP host. Clients without form support leave requests pending.

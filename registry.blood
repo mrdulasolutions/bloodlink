@@ -90,7 +90,8 @@ fn registry_operation(a: Adapter, action: Operation) -> bool {
     if a.id == "linux-usb" && a.transport == "usb" { return action.op == "usb.describe" }
     if a.id=="mentra-live-sample" && a.transport=="ble" {
         return (action.id=="camera.capture" && action.op=="ble.photo_once") ||
-               (action.id=="microphone.sample" && action.op=="ble.audio_once")
+               (action.id=="microphone.sample" && action.op=="ble.audio_once") ||
+               (action.id=="av.stream" && action.op=="ble.av_once")
     }
     a.id == "mentra-live" && a.transport == "ble" &&
         (action.op == "ble.battery" || action.op == "ble.status" || action.op == "ble.inspect")
@@ -154,10 +155,10 @@ fn registry_index(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,
     names.sort()
     let rows = std.Vec.new<str>()
     for id in names {
-        if !valid_adapter_id(id) || id=="mentra-live-sample" { return "" }
+        if !valid_adapter_id(id) { return "" }
         let raw = registry_text("$dir/$id.json", 16384)?
         let .Some(a) = parse_adapter(raw) else { return "" }
-        if a.id != id { return "" }
+        if a.id != id || (id=="mentra-live-sample" && raw!=SAMPLE_MANIFEST) { return "" }
         rows.push("\"${id}\":\"${registry_digest(raw)}\"")
     }
     let body = std.text.join(rows, ",")
@@ -207,6 +208,9 @@ pub fn list_adapters() -> std.Vec<Adapter> needs { std.sys.Fs } fails { std.sys.
     let items = std.Vec.new<Adapter>()
     let ids = std.Vec.new<str>()
     for key in ["demo-sensor","linux-usb","mentra-live"] { ids.push(key.clone()) }
+    if std.os.target() is .MacOs {
+        ids.push("mentra-live-sample")
+    }
     if std.sys.Fs.exists(".local/registry")? {
         for item in std.sys.Fs.list(".local/registry")? {
             if !item.name.ends_with(".json") { continue }
@@ -226,7 +230,6 @@ fn install_definition(raw: str, pin: str) -> str needs { std.sys.Fs } fails { st
     let digest = registry_digest(raw)
     if !pin.is_empty() && digest != pin { return "Error: manifest SHA-256 mismatch" }
     let .Some(a) = parse_adapter(raw) else { return "Error: expected a valid v2 manifest" }
-    if a.id=="mentra-live-sample" {return "Error: one-time media is a runtime-only driver"}
     let path = ".local/registry/${a.id}"
     if bundled_adapter(a.id) || std.sys.Fs.exists("${path}.json")? {
         if raw != registered_bytes(a.id)? { return "Error: cannot overwrite a bundled or installed definition" }

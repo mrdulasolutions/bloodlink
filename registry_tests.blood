@@ -57,13 +57,14 @@ test "catalog index covers exact bytes and membership" {
 
 test "install round trip is immutable and detects changed local files" {
     provide { std.sys.MemFs } {
+        let before=list_adapters()?.len()
         let data = fixture_manifest()
         assert install_definition(data,"bad")?.starts_with("Error:")
         assert load_adapter("meter")?.is_none()
         assert !install_definition(data,registry_digest(data))?.starts_with("Error:")
         assert !install_definition(data,"")?.starts_with("Error:")
         assert install_definition(data.replace("Meter","Other"),"")?.starts_with("Error:")
-        assert list_adapters()?.len() == 1
+        assert list_adapters()?.len() == before+1
         assert load_adapter("meter")?.is_some()
         std.sys.write_text(".local/registry/meter.json",data.replace("mV ","V"))?
         assert load_adapter("meter")?.is_none()
@@ -178,7 +179,7 @@ test "binary lengths and stream limits are canonical and transport specific" {
     for other in ["virtual","usb","ble"] { assert parse_adapter(source.replace("virtual",other)).is_none() }
 }
 
-test "a catalog or local installation cannot claim the runtime-only media ID" {
+test "a catalog or local installation cannot replace the reviewed media binding" {
     provide {std.sys.MemFs} {
         let raw=fixture_manifest().replace("meter","mentra-live-sample")
         assert parse_adapter(raw).is_none()

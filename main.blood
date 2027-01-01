@@ -46,7 +46,7 @@ fn execute_as(req:Request,agent:str)->str needs {std.sys.Fs,BlueBus, MacBle,Seri
 
 fn cli(args:std.Vec<str>)->str needs {std.sys.Fs,BlueBus, MacBle,SerialPort,std.os.Libc,std.sys.Net,http.Client,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
     if args.is_empty() || args[0]=="--help" || args[0]=="help" || args[0]=="-h" {
-        return r#"BloodLink 0.8 | A device runtime for agents
+        return r#"BloodLink 0.9 | A device runtime for agents
 Usage: bloodlink COMMAND [ARGUMENTS]
   add "PUBLIC MODEL" [SELECTOR]             Search GitHub and match local devices
   add_offline "PUBLIC MODEL" [SELECTOR]     Match locally without an online search
@@ -89,18 +89,19 @@ Usage: bloodlink COMMAND [ARGUMENTS]
   session @NAME STEPS_JSON                  Run up to 16 serial or TCP operations
   sdk --help | registry --help              Develop or distribute adapters
   search [TERM] | install ID_OR_FILE [SHA256]
+  media-test                                Rehearse local encrypted A/V on Mac with synthetic signals
   update | publish FILE [--submit]          Sync or contribute via GitHub
   doctor [@NAME [CAPABILITY] | ID]        Check runtime or diagnose a failure offline
   --version | mcp [--agent LABEL [--chat] | @NAME ...]
 Example: bloodlink invoke @bench sample.read"#
     }
     let cmd=args[0]
-    if cmd=="--version" {return "BloodLink 0.8.0"}
+    if cmd=="--version" {return "BloodLink 0.9.0"}
     if cmd=="doctor" && args.len()==1 {
         let drivers: Vec<str> = ["serial","tcp","bridge"]
         if std.os.target() is .Linux { drivers.push("linux-usb"); drivers.push("mentra-live") }
         if std.os.target() is .MacOs { drivers.push("corebluetooth"); drivers.push("mentra-live"); drivers.push("mentra-live-sample") }
-        return "{\"version\":\"0.8.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
+        return "{\"version\":\"0.9.0\",\"adapters\":${list_adapters()?.len()},\"usb_sysfs\":${std.sys.Fs.exists("/sys/bus/usb/devices")?},\"drivers\":${std.json.encode(drivers)}}"
     }
     if cmd=="connect" && args.len()==2 && args[1]=="--help" {
         return r#"Usage: bloodlink connect NAME ADAPTER ENDPOINT [BAUD] [--only ID,ID]
@@ -165,6 +166,13 @@ Example for the simulated lamp, replacing PORT with the number printed by lamp-s
 pub fn main()->u8 fails {std.sys.IoError} {
     provide {std.sys.Host, BlueBus, MacBle,SerialPort,std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default())} {
         let args=std.os.args()
+        if args==["media-test"] {
+            let demo=ChatReview {kind:"loopback",id:"",message:"",keys:[],titles:[]}
+            let result=receive_live(demo,"")
+            if result.content[0] is .Text {text} {std.sys.Stdio.write_out("$text\n")?}
+            if result.is_error() || result.content.len()<4 {return 1}
+            return 0
+        }
         if !args.is_empty() && args[0]=="mcp" {return serve(args.slice(1,args.len()))}
         let output:std.Option<str>=try cli(args)
         let text=output ?? "Error: could not read or write the requested resource"

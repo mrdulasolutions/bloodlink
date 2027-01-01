@@ -33,6 +33,17 @@ If you confirm a new, eligible integration, BloodLink asks whether to contribute
 
 If your client lacks forms, the optional macOS **Requests** panel and local owner commands remain available. On either platform, `./bloodlink inbox` lists local requests. Use `permit ID` to allow an investigation, `review REQUEST_ID` to inspect proposed actions and `allow REQUEST_ID glasses --only battery.read` to grant a subset. Use `deny REQUEST_ID` to decline. The investigation and grant end independently with `end ID` and `revoke @glasses`.
 
+## Run the Mentra Live reference example
+
+The [public media package](packages/mentra-live-sample/README.md) walks through discovery, approval, offline testing and actual use. Rehearse without glasses on either platform after [building the CLI](#build-from-source).
+
+```sh
+./bloodlink registry review mentra-live-sample
+./bloodlink sdk test-file catalog/mentra-live-sample.json packages/mentra-live-sample/fixtures.json
+```
+
+Expect three passing actions. To [let an agent see and hear](packages/mentra-live-sample/README.md#give-the-agent-eyes-and-ears), ask it to try `media_demo` and verify both attachment types. Use `observe` for one Bluetooth photo or WAV, or both in sequence. For a timed Wi-Fi feed install `ffmpeg-full` on the Mac, run `./bloodlink media-test` and select `av.stream`. The agent receives up to six frames and audio after stop. Each observation requires fresh permission to share. External RTMPS broadcasting remains a separate choice. See [device details](docs/mentra.md).
+
 ## When a device fails
 
 Ask “Diagnose that failure before trying again.” [BloodLink Doctor](docs/doctor.md) reads the latest local result for the approved operation and tells the agent what to check next. The agent can research vendor documentation and source code, reproduce the problem offline and propose a bounded test. Diagnosis alone never opens hardware or retries a command.
@@ -119,9 +130,10 @@ Both replies should report `"value":"75"` and `"evidence":"bridge_reply"`. After
 
 ## Build from source
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 16+ and Git. Linux also needs the systemd development library (`libsystemd-dev` on Ubuntu). On Apple Silicon, install the Xcode command-line tools. The initial build fetches the locked Blood packages.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 16+ and Git. Linux also needs the systemd development library (`libsystemd-dev` on Ubuntu). On Apple Silicon, install the Xcode command-line tools. The initial build fetches the locked Blood packages. On macOS 15+ the setup command also downloads and verifies [Google liblc3 1.1.3](https://github.com/google/liblc3/tree/v1.1.3) and builds the static decoder. The command is a no-op on Linux. See the [dependency notice](third-party/liblc3/README.md).
 
 ```sh
+blood run tools/codec.blood
 blood check
 blood test
 blood build --opt 1 -o bloodlink
@@ -136,7 +148,7 @@ The tests exercise a pseudo-terminal and local TCP sockets. [CI](.github/workflo
 
 ## macOS desktop app
 
-Keep `desktop/BloodLink.app` in its original folder alongside the runtime workspace. Use **Agent setup** to copy a client configuration. Open **Requests** to review inspections, compare evidence, request development and select actions. **Connections** lists the active grants and lets you revoke them. The app uses the CLI beside the `desktop` directory. Build the CLI first, then run the following from the same checkout. The preview uses a local ad hoc signature. It has no Apple notarization.
+Keep `desktop/BloodLink.app` in its original folder alongside the runtime workspace. Use **Agent setup** to copy a client configuration. Open **Requests** to review inspections, compare evidence, request development and select actions. **Connections** lists the active grants and lets you revoke them. The app uses the CLI beside the `desktop` directory. Build the CLI first, then run the following from the same checkout. These developer builds use ad hoc signatures. See [Mac distribution](docs/macos-distribution.md) for Developer ID signing, notarization and verification.
 
 ```sh
 cd desktop
@@ -161,4 +173,4 @@ The [runtime](docs/architecture.md) handles permissions and device I/O. The [SDK
 ./bloodlink sdk plan field-probe
 ```
 
-Edit the local manifest and fixtures to match the documented protocol. Search the pinned catalog with `./bloodlink search`. Use `./bloodlink registry updates` and [review changes](REGISTRY.md#upgrade-behavior) before upgrading installed adapters. `./bloodlink update` refreshes the [reviewed snapshot](https://github.com/mrdulasolutions/bloodlink-registry/tree/77d185812217788c22d41ac09c903c6e05133fe3/catalog). Review the [agent workflow](WORKFLOW.md), [contribution guide](CONTRIBUTING.md) and [security notes](SECURITY.md) before sharing anything. Keep addresses, local grants and observations private.
+Edit the local manifest and fixtures to match the documented protocol. Search the pinned catalog with `./bloodlink search`. Use `./bloodlink registry updates` and [review changes](REGISTRY.md#upgrade-behavior) before upgrading installed adapters. `./bloodlink update` refreshes the [reviewed snapshot](https://github.com/mrdulasolutions/bloodlink-registry/tree/2d7b6864b7c723768996cebb82f693f87f8c6aa4/catalog). Review the [agent workflow](WORKFLOW.md), [contribution guide](CONTRIBUTING.md) and [security notes](SECURITY.md) before sharing anything. Keep addresses, local grants and observations private.

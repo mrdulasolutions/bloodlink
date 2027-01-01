@@ -32,9 +32,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
       - run: git ls-files -z | blood run tests/source.blood
+      - if: runner.os == 'macOS'
+        run: blood run tools/codec.blood
       - run: blood check
       - run: blood test
       - run: blood build --opt 1 -o bloodlink
+      - run: ./bloodlink registry check
+      - run: ./bloodlink sdk test-file catalog/mentra-live-sample.json packages/mentra-live-sample/fixtures.json
       - run: blood build lamp.main --opt 1 -o lamp-simulator
       - run: blood run tests/acceptance.blood
       - run: blood run tests/protocol.blood

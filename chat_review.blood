@@ -34,7 +34,7 @@ fn chat_review(id: str,agent: str) -> Option<ChatReview>
         let rate=if p.endpoint.starts_with("serial:") {if p.baud.is_empty() {" at 9600 baud"} else {" at ${p.baud} baud"}} else {""}
         let install=if p.source=="installed" {""} else {" This installs the reviewed ${p.source} definition locally."}
         let message="Allow $agent to use ${p.adapter} at ${std.json.encode(p.endpoint)}$rate as @$alias for up to one hour?$install Select only the actions you want. Unselected actions stay unavailable on this connection."
-        if p.adapter=="mentra-live-sample" {message.push(" Each selected sensor can run once. Samples stay local unless separately shared.")}
+        if p.adapter=="mentra-live-sample" {message.push(" Each action runs once. Photo and WAV stay local. Streaming sends both sensors over Wi-Fi. Sending media to the agent or streaming requires a second prompt.")}
         if !intent.is_empty() {message.push("\nProposed task (untrusted text)  ${std.json.encode(intent)}")}
         let keys=Vec.new<str>()
         let titles=Vec.new<str>()
@@ -78,6 +78,9 @@ fn review_form(r: ChatReview,nonce: str) -> str {
     for i in 0..r.titles.len() {
         fields.push("\"a$i\":{\"type\":\"boolean\",\"title\":${std.json.encode(r.titles[i])},\"default\":false}")
     }
+    if r.kind=="av" {
+        fields.push(r#""receiver":{"type":"string","minLength":12,"maxLength":140,"title":"Your non-secret RTMPS ingest URL, without credentials or a stream key"}"#)
+    }
     let properties=std.text.join(fields,",")
     "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(nonce)},\"method\":\"elicitation/create\",\"params\":{\"message\":${std.json.encode(r.message)},\"requestedSchema\":{\"type\":\"object\",\"properties\":{$properties}}}}\n"
 }
@@ -112,6 +115,11 @@ fn chat_selection(r: ChatReview,line: [u8],nonce: str) -> str fails {std.json.Ba
         let name="a$i"
         if data.get_field(name)? is .Some(value) && value.as_bool()? {chosen.push(r.keys[i].clone())}
         names.push(move name)
+    }
+    if r.kind=="av" {
+        let url=data.field("receiver")?.as_str()?
+        if !chat_members(data,["a0","receiver"])? || chosen.len()!=1 || !av_url(url) {return ""}
+        return move url
     }
     if !chat_members(data,names)? || (r.kind!="access" && chosen.len()!=1) {return ""}
     std.text.join(chosen,",")

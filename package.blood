@@ -1,6 +1,6 @@
 Package {
     name: "bloodlink"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "bloodlink.main"
     ffi: Ffi {
         symbols: [
@@ -13,9 +13,10 @@ Package {
             "poll", "read", "strncpy", "tcgetattr", "tcsetattr", "cfmakeraw", "cfsetspeed", "openpty",
             "objc_getClass", "objc_allocateClassPair", "objc_registerClassPair", "objc_disposeClassPair",
             "objc_getAssociatedObject", "objc_setAssociatedObject", "sel_registerName", "class_addMethod",
-            "objc_msgSend", "bl_cb_*"
+            "objc_msgSend", "bl_cb_*", "calloc", "free",
+            "lc3_decoder_size", "lc3_setup_decoder", "lc3_decode"
         ]
-        macos: Link { frameworks: ["Foundation","CoreBluetooth"] }
+        macos: Link { lib_dirs: [".build-lc3"], libs: ["lc3"], frameworks: ["Foundation","CoreBluetooth"] }
         linux: Link { libs: ["systemd"] }
     }
     grants: [

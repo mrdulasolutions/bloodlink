@@ -1,0 +1,40 @@
+namespace bloodlink
+
+// The glasses send 10 ms LC3 frames. Keep one decoder per recording.
+// The Mac target statically links pinned liblc3. A corrupt frame must
+// never result in a fabricated recording from packet loss concealment.
+fn sample_wav(frames: [u8]) -> Option<std.bytes.Bytes> needs {MacBle} {
+    if !(std.os.target() is .MacOs) || frames.len()==0 || frames.len()>20000 || frames.len()%40!=0 {return .None}
+    let size=MacBle.decoder_size(10000,16000).to_u64()
+    if size==0 || size>1048576 {return .None}
+    let storage=MacBle.allocate(1,size)
+    if storage==0 {return .None}
+    defer MacBle.release_memory(storage)
+    let codec=MacBle.decoder(10000,16000,16000,storage)
+    if codec==0 {return .None}
+    let n=frames.len()*8
+    let wav=pcm_header(n)
+    wav.resize(n+44,0)
+    for i in 0..frames.len()/40 {
+        let at=44+i*320
+        if MacBle.decode_frame(codec,frames[i*40..i*40+40],40,0,mut wav.slice_mut(at,at+320),1)!=0 {return .None}
+    }
+    .Some(move wav)
+}
+
+fn pcm_header(n:u64) -> std.bytes.Bytes {
+    let wav=std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le((n+36).to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(16000)
+    wav.push_u32_le(32000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(n.to_u32())
+    wav
+}

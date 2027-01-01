@@ -25,7 +25,7 @@ fn mac_media_receive(obj: u64,item: u64) needs {MacBle} {
     let _=MacBle.one(buf,MacBle.sel(c"appendData:"),data)
 }
 
-priv fn sample_raw(buf: u64) -> std.bytes.Bytes needs {MacBle} {
+fn sample_raw(buf: u64) -> std.bytes.Bytes needs {MacBle} {
     let n=mac_get(buf,c"length")
     let raw=std.bytes.Bytes.new()
     if n==0 || n>5242880 {return raw}
@@ -34,7 +34,7 @@ priv fn sample_raw(buf: u64) -> std.bytes.Bytes needs {MacBle} {
     raw
 }
 
-priv fn sample_send(obj: u64,peer: u64,tx: u64,frame: [u8]) -> bool needs {MacBle} {
+fn sample_send(obj: u64,peer: u64,tx: u64,frame: [u8]) -> bool needs {MacBle} {
     if mac_get(peer,c"state")!=2 || frame.len()>MacBle.one(peer,MacBle.sel(c"maximumWriteValueLengthForType:"),0) {return false}
     MacBle.put(obj,MacBle.sel(c"peripheral:didWriteValueForCharacteristic:error:"),0,1)
     let packet=MacBle.data(MacBle.cls(c"NSData"),MacBle.sel(c"dataWithBytes:length:"),frame)
@@ -42,7 +42,7 @@ priv fn sample_send(obj: u64,peer: u64,tx: u64,frame: [u8]) -> bool needs {MacBl
     true
 }
 
-priv fn sample_ack(obj: u64,tx: u64) -> bool needs {MacBle,std.sys.Clock} {
+fn sample_ack(obj: u64,tx: u64) -> bool needs {MacBle,std.sys.Clock} {
     mac_ready(obj,c"peripheral:didWriteValueForCharacteristic:error:",tx,2)
 }
 
@@ -101,7 +101,8 @@ priv fn sample_audio_session(obj: u64,peer: u64,tx: u64,buf: u64,little: bool,g:
     let data=sample_raw(buf)
     let frames=sample_audio(data.view_of())
     if frames.len()==0 {return "Error: no valid glasses LC3 frames (${data.len()} bytes received). Stop sent."}
-    let result=sample_save(g,frames.view_of(),"lc3")
+    let .Some(wav)=sample_wav(frames.view_of()) else {return "Error: LC3 decoding failed. Microphone stopped."}
+    let result=sample_save(g,wav.view_of(),"wav")
     if !result.starts_with("Error:") && !sample_varies(frames.view_of()) {
         return "Error: identical microphone frames. Check the local sample before declaring success. $result"
     }
@@ -193,7 +194,8 @@ priv fn sample_image_session(obj: u64,peer: u64,tx: u64,buf: u64,little: bool,g:
 fn mac_sample(obj: u64,peer: u64,rx: u64,tx: u64,chars: u64,g: SampleGrant) -> str
     needs {MacBle,std.sys.Fs,std.sys.Clock} {
     let audio=g.action=="microphone.sample"
-    if !sample_valid(g) || (!audio && g.action!="camera.capture") {return "Error: invalid media permission"}
+    let stream=g.action=="av.stream"
+    if !sample_valid(g) || (!audio && !stream && g.action!="camera.capture") {return "Error: invalid media permission"}
     let media=0u64
     for i in 0..mac_get(chars,c"count") {
         let item=MacBle.one(chars,MacBle.sel(c"objectAtIndex:"),i)
@@ -201,7 +203,7 @@ fn mac_sample(obj: u64,peer: u64,rx: u64,tx: u64,chars: u64,g: SampleGrant) -> s
         if audio && mac_uuid(item,"6e400002-b5a3-f393-e0a9-e50e24dcca9e") {media=item}
         if !audio && mac_uuid(item,"72ff") {media=item}
     }
-    if media==0 {return "Error: required media channel absent"}
+    if !stream && media==0 {return "Error: required media channel absent"}
     let enable=MacBle.sel(c"setNotifyValue:forCharacteristic:")
     MacBle.put(obj,MacBle.sel(c"blRX"),rx,1)
     let _=MacBle.two(peer,enable,1,rx)
@@ -210,6 +212,12 @@ fn mac_sample(obj: u64,peer: u64,rx: u64,tx: u64,chars: u64,g: SampleGrant) -> s
         mac_get(rx,c"isNotifying")==0 {return "Error: no control notifications"}
     let wire=sample_ready(obj,peer,tx)
     if wire.starts_with("Error:") {return move wire}
+    if stream {
+        let control=PhotoSetup {}
+        let answer=sample_ready_exchange(obj,peer,tx,wire=="le",g,mut control)
+        if answer.starts_with("Error:") {return move answer}
+        return mac_av_session(obj,peer,tx,answer=="le",g)
+    }
     let buf=mac_get(MacBle.cls(c"NSMutableData"),c"data")
     MacBle.put(obj,MacBle.sel(c"blSample"),buf,1)
     MacBle.put(obj,MacBle.sel(c"blMedia"),media,1)
@@ -289,7 +297,7 @@ fn mac_photo_channel(item: u64,file: bool) -> bool needs {MacBle} {
     sample_photo_channel(head.view_of(),file)
 }
 
-priv fn sample_app_ack(obj: u64,peer: u64,tx: u64,little: bool,mid: u64) -> bool needs {MacBle,std.sys.Clock} {
+fn sample_app_ack(obj: u64,peer: u64,tx: u64,little: bool,mid: u64) -> bool needs {MacBle,std.sys.Clock} {
     let msg="{\"type\":\"msg_ack\",\"mId\":$mid,\"timestamp\":${std.sys.Clock.wall().ns/1000000}}"
     let ack=sample_command("{\"C\":${std.json.encode(msg)}}",little)
     sample_send(obj,peer,tx,ack.view_of()) && sample_ack(obj,tx)

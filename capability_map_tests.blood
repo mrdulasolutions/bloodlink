@@ -21,7 +21,7 @@ test "capability map separates Mentra inspection, telemetry, model notes and own
     let review = implemented_rows(selected,[],[],[],false)
     assert review.len()==1 && review[0].id=="battery.read"
     let report = capability_rows(a,[],[],[],[],true)
-    assert report.len() == 9
+    assert report.len() == 11
     assert report[0].status == "available" && report[0].permission == "ungranted"
     assert report[1].status == "available" && report[1].detail.contains("charging")
     assert report[2].status == "verified" && report[2].permission == "investigation_only"
@@ -29,11 +29,13 @@ test "capability map separates Mentra inspection, telemetry, model notes and own
         assert report[i].permission == "unavailable" && report[i].source.starts_with("https://")
         assert report[i].status == "buildable" || report[i].status == "unsupported"
     }
-    assert report[3].id == "camera.capture" && report[3].detail.contains("receiver")
-    assert report[4].id == "microphone.stream" && report[4].detail.contains("consent")
-    assert report[5].id == "button.events" && report[6].id == "battery.monitor"
-    assert report[7].id == "camera.stream" && report[7].status=="buildable"
-    assert report[8].id == "display.show" && report[8].status == "unsupported"
+    assert report[3].id == "camera.capture" && report[3].detail.contains("mentra-live-sample")
+    assert report[4].id == "microphone.sample" && report[4].detail.contains("WAV")
+    assert report[5].id == "av.stream" && report[5].detail.contains("RTMPS")
+    assert report[6].id == "microphone.stream" && report[6].detail.contains("consent")
+    assert report[7].id == "button.events" && report[8].id == "battery.monitor"
+    assert report[9].id == "camera.stream" && report[9].status=="buildable"
+    assert report[10].id == "display.show" && report[10].status == "unsupported"
     let granted = capability_rows(a,[],["battery.read","device.inspect"],[],[],true)
     assert granted[0].status == "available" && granted[0].permission == "allowed"
     assert granted[1].status == "restricted" && granted[1].permission == "restricted"
@@ -89,10 +91,10 @@ test "capability map cannot upgrade a finding, replace an action or override mod
         map_note("fake","verified",source)]
     let a = map_adapter("mentra-live","ble",[Operation {id:"battery.read",op:"ble.battery",value:""}])
     let report = capability_rows(a,findings,["battery.read","extra.read"],["extra.read"],[],false)
-    assert report.len() == 8 && report[0].status == "available"
+    assert report.len() == 10 && report[0].status == "available"
     assert report[1].status == "buildable" && report[1].source != source
-    assert report[7].id == "extra.read" && report[7].status == "buildable"
-    assert report[7].permission == "unavailable" && report[7].source == source
+    assert report[9].id == "extra.read" && report[9].status == "buildable"
+    assert report[9].permission == "unavailable" && report[9].source == source
     let unknown = map_adapter("","serial",[])
     let pending = capability_rows(unknown,[map_note("sensor","investigating","")],[],[],[],false)
     assert pending.len() == 1 && pending[0].status == "investigating" && pending[0].permission == "unavailable"

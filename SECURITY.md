@@ -20,6 +20,8 @@ The project configuration enables `mcp --agent workspace --chat`. Use a host you
 
 ## One-time media
 
+The public manifest binds an exact operation set and cannot replace the compiled driver. Broadcasts are restricted to a trusted local MCP host with form support. An `observe` call requires a separate decision to send fresh media to the named agent and its chat provider. A local stream launches the fixed Homebrew `ffmpeg-full` binary on Apple Silicon. The generated receiver configuration keeps the live SRT passphrase out of command arguments, logs and the model. Only use a trusted Mac, host and Wi-Fi network. The passphrase travels to the glasses over Bluetooth. Receiver files are temporary and may survive a crash under `.local/receiver-*`. For external broadcast the owner supplies the RTMPS route at invocation. Use only a non-secret route on a receiver you control. Never put credentials or stream keys into forms. A malicious host could forge decisions or retain input. The receiver can retain or distribute both tracks. A device status message cannot verify destination identity or successful playback. See the [shutdown procedure](docs/mentra.md#live-audio-and-video).
+
 The macOS sample driver binds each permission to the selected glasses, investigation, task and action. A capture consumes its use before sending the start command. Failed delivery can still mean the shutter fired. Never replay a sensor command without a fresh decision. Follow shutdown warnings immediately. Private files under `.local/samples` survive revocation. Keep `.local/sample-claims` intact when removing files. Use [Doctor](docs/doctor.md) for offline diagnosis and never include recordings or raw control traffic in a public report.
 
 ## Agent requests

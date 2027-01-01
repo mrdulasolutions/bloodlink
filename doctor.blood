@@ -14,6 +14,10 @@ fn diagnostic_code(error: str) -> str {
     if error=="metadata_only" {return "metadata_only"}
     if !error.starts_with("Error:") {return "reply"}
     if error.contains("Power off") || error.contains("power off") {return "stop_unconfirmed"}
+    if error.contains("LC3 decoding failed") {return "audio_decode"}
+    if error.contains("stream receiver incomplete") {return "stream_receiver"}
+    if error.contains("stream failed") || error.contains("stream interrupted") {return "stream_ended"}
+    if error.contains("stream control frame") {return "stream_setup"}
     if error.contains("already used") {return "spent"}
     if error.contains("file payload negotiation") || error.contains("file channel open unresolved") ||
         error.contains("photo channel closed during setup") || error.contains("photo transfer setup") {return "file_setup"}
@@ -79,6 +83,10 @@ priv fn diagnostic_advice(code: str,transport: str) -> str {
     if code=="transfer_error_marker" {return "The control frames mention a transfer failure or timeout. Check the documented transport limits and file receiver. This does not establish whether the shutter fired."}
     if code=="transfer_announced" {return "An announcement marker was received without a complete file. Check subscribed channels, expected packet count and the BLE payload limit against the negotiated transfer size."}
     if code=="reply" {return "A previous operation returned a result. Verify the outcome with the owner. No new hardware check was performed."}
+    if code=="stream_receiver" {return "The glasses reported stop but the Mac could not verify both tracks. Run the local encrypted synthetic test and check the Wi-Fi path, firewall and device SRT support before requesting new permission."}
+    if code=="stream_setup" {return "No start sent. Check the local Bluetooth write capacity and the length of the non-secret receiver address."}
+    if code=="stream_ended" {return "Stop confirmed. Check glasses Wi-Fi and both tracks on the selected SRT or RTMPS receiver. Do not disclose private receiver details."}
+    if code=="audio_decode" {return "Microphone stopped. Check LC3 frame integrity and run the bundled synthetic tone test before requesting another capture."}
     if code=="stop_unconfirmed" {return "Tell the owner to power off the device now. Stop all testing until shutdown is confirmed."}
     if code=="photo_no_packets" {return "The driver reached the photo write and received no image bytes. A write acknowledgment does not verify capture. Ask whether the shutter or indicator activated. Check BLE transfer mode, file announcement, transfer failure, application acknowledgments and the negotiated payload limit on both notification channels."}
     if code=="photo_partial" || code=="photo_invalid" {return "Check the first missing index, packet sizes, declared length, endianness, checksum, file ID and JPEG or AVIF framing. Never present a partial image."}
@@ -119,6 +127,7 @@ fn diagnose(key: str,action: str,transport: str,media: bool,reported: str) -> Di
         }
     }
     let offline=if media && action=="camera.capture" {"Simulate a successful file transfer, zero packets, truncated notifications, an unrelated file and corrupt checksums. Verify one sensor write maximum."}
+        else if media && action=="av.stream" {"Replay matching and mismatched stream IDs, cancellation, missing status and failure to confirm stop. Never send test traffic to a real ingest URL."}
         else if media {"Decode synthetic LC3 and verify the time limit, silence detection and stop path."}
         else if transport=="network" || transport=="serial" {"Compare draft_encode with the manual. Test exact bytes, split replies, timeouts and disconnection against an isolated simulator."}
         else {"Model documented responses and malformed packets with synthetic fixtures. Test permission denial, disconnect and revocation."}
@@ -192,6 +201,9 @@ fn device_doctor(req: Request,agent: str) -> str needs {std.sys.Fs,std.sys.Clock
         plan.queries.push("site:github.com $model issues $topic")
         if mentra && (req.capability.is_empty() || req.capability=="camera.capture") {
             plan.queries.push("site:github.com/Mentra-Community Mentra Live BLE take_photo ble_photo_ready file_announce transfer_failed")
+        }
+        if mentra && req.capability=="av.stream" {
+            plan.queries.push("site:docs.mentraglass.com Mentra Live stream_status RTMPS keep alive")
         }
         if mentra && (req.capability.is_empty() || req.capability=="microphone.sample") {
             plan.queries.push("site:github.com/Mentra-Community Mentra Live LC3 enable_custom_audio_tx microphone")
